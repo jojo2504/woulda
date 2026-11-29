@@ -1,0 +1,528 @@
+//! Backtest settings.
+
+use time::OffsetDateTime;
+
+use crate::data::Interval;
+
+/// Ticker symbol, e.g. `"AAPL"`.
+///
+/// Symbols are interned: every API that takes a symbol accepts any
+/// `AsRef<str>` (`&str`, `String`) and stores it once for the whole program
+/// (see [`intern`]), so a `Ticker` is a cheap copyable `&'static str`.
+pub type Ticker = &'static str;
+
+/// Currency code, e.g. `"USD"`. Interned like [`Ticker`].
+pub type Currency = &'static str;
+
+/// Interns a symbol or currency code: returns the one `&'static str` kept
+/// for it, storing it on first use. Each distinct name is stored once for
+/// the life of the program.
+pub fn intern(name: &str) -> &'static str {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static NAMES: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let mut names = NAMES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(&known) = names.get(name) {
+        return known;
+    }
+    let stored: &'static str = Box::leak(name.to_owned().into_boxed_str());
+    names.insert(stored);
+    stored
+}
+
+/// Position of a ticker in the [`Config`] ticker list.
+///
+/// The engine hands these out (see [`View::ticker`](crate::backtest::View::ticker)
+/// and [`View::ticker_id`](crate::backtest::View::ticker_id)).
+/// Tickers are always processed in this order, so runs are reproducible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TickerId(pub(crate) usize);
+
+impl TickerId {
+    /// Index in the config's ticker list.
+    pub fn index(self) -> usize {
+        self.0
+    }
+}
+
+/// Time span of a backtest, as the half-open interval `[start, end)`.
+///
+/// `start` is inclusive and `end` is exclusive: a bar at exactly `end` is not
+/// simulated. To cover a whole month, set `end` to the first instant of the
+/// next month instead of `23:59:59.99`.
+///
+/// A bar belongs to the range when the start of its slot (see
+/// [`Interval::slot`]) is inside it.
+///
+/// # Example
+///
+/// ```
+/// use time::macros::datetime;
+/// use woulda::backtest::config::DateRange;
+///
+/// // All of January 2024.
+/// let january = DateRange::new(
+///     datetime!(2024-01-01 0:00 UTC),
+///     datetime!(2024-02-01 0:00 UTC),
+/// ).unwrap();
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DateRange {
+    /// First instant included in the backtest.
+    pub start: OffsetDateTime,
+    /// First instant excluded from the backtest.
+    pub end: OffsetDateTime,
+}
+
+/// A [`DateRange`] would be empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("empty date range: start {start} is not before end {end}")]
+pub struct DateRangeError {
+    /// The start given.
+    pub start: OffsetDateTime,
+    /// The end given.
+    pub end: OffsetDateTime,
+}
+
+impl DateRange {
+    /// Creates a range from `start` (inclusive) to `end` (exclusive).
+    ///
+    /// # Errors
+    ///
+    /// [`DateRangeError`] if `start >= end`, because the range would be empty.
+    pub fn new(start: OffsetDateTime, end: OffsetDateTime) -> Result<Self, DateRangeError> {
+        if start < end {
+            Ok(Self { start, end })
+        } else {
+            Err(DateRangeError { start, end })
+        }
+    }
+}
+
+/// How a trade's fee is computed from its notional (`price * quantity`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FeeKind {
+    /// Constant fee per trade, like Trade Republic.
+    Constant(f64),
+    /// Fraction of the notional: `0.001` is 0.1%.
+    Percentage(f64),
+    /// Flat `fee_before_limit` while the notional is at most `limit`,
+    /// then `fee_after_limit` as a fraction of the notional.
+    FlatThenPercentage {
+        /// Notional up to which the flat fee applies.
+        limit: f64,
+        /// Flat fee for trades up to `limit`.
+        fee_before_limit: f64,
+        /// Fraction of the notional for trades above `limit`.
+        fee_after_limit: f64,
+    },
+}
+
+/// Trading fees.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fee(pub FeeKind);
+
+impl Fee {
+    /// Fee for one trade of the given notional.
+    pub fn on(&self, notional: f64) -> f64 {
+        match self.0 {
+            FeeKind::Constant(fee) => fee,
+            FeeKind::Percentage(rate) => notional * rate,
+            FeeKind::FlatThenPercentage {
+                limit,
+                fee_before_limit,
+                fee_after_limit,
+            } => {
+                if notional <= limit {
+                    fee_before_limit
+                } else {
+                    notional * fee_after_limit
+                }
+            }
+        }
+    }
+}
+
+/// Default starting cash.
+pub const DEFAULT_CASH: f64 = 10_000.0;
+
+/// History loaded before the start date, so indicators are ready when
+/// trading starts. Warm-up bars feed [`Rule::prepare`](crate::rule::Rule::prepare)
+/// and [`View::series`](crate::backtest::View::series), but no order fills and
+/// no rule runs on them, and they are not in the equity curve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Warmup {
+    /// No history before the start date.
+    #[default]
+    None,
+    /// Exactly this many bars per ticker before the start date (fewer if
+    /// the data does not go back that far).
+    Bars(usize),
+    /// Every bar in this span before the start date.
+    Duration(time::Duration),
+}
+
+/// What to do with bad bars (see [`DataIssue`](crate::data::DataIssue)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DataPolicy {
+    /// Refuse to run: the first bad bar is a [`SetupError`](crate::backtest::errors::SetupError).
+    #[default]
+    Strict,
+    /// Drop bad bars and report them in
+    /// [`BacktestResult::data_warnings`](crate::result::BacktestResult::data_warnings).
+    /// When two bars share a slot, the one whose original timestamp is on
+    /// the grid is kept (data sources often append a live, off-grid bar).
+    Lenient,
+}
+
+/// Margin account settings. Without them the account is cash only: long
+/// positions, paid in full.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Margin {
+    /// Equity needed to add exposure, as a fraction of the gross exposure
+    /// after the trade: `0.5` allows 2x leverage.
+    pub initial: f64,
+    /// Equity below which every position is liquidated, as a fraction of
+    /// the gross exposure. Checked at every close.
+    pub maintenance: f64,
+    /// Annual interest charged on negative cash, as a fraction.
+    pub interest_rate: f64,
+    /// Annual fee on the value of short positions, as a fraction.
+    pub borrow_rate: f64,
+}
+
+impl Margin {
+    /// US Reg T style: 50% initial, 25% maintenance, no interest or borrow fee.
+    pub fn reg_t() -> Self {
+        Self {
+            initial: 0.5,
+            maintenance: 0.25,
+            interest_rate: 0.0,
+            borrow_rate: 0.0,
+        }
+    }
+
+    /// Sets the interest on borrowed cash.
+    pub fn with_interest_rate(mut self, rate: f64) -> Self {
+        self.interest_rate = rate;
+        self
+    }
+
+    /// Sets the fee on short positions.
+    pub fn with_borrow_rate(mut self, rate: f64) -> Self {
+        self.borrow_rate = rate;
+        self
+    }
+}
+
+/// Backtest settings.
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// Every ticker: traded ones first, then references, in id order.
+    pub(crate) ticker: Vec<Ticker>,
+    /// Whether each ticker is data only.
+    pub(crate) reference: Vec<bool>,
+    /// Currency each ticker trades in.
+    pub(crate) currency: Vec<Currency>,
+    /// Local time of each ticker's exchange: UTC + this many seconds.
+    pub(crate) session_offset: Vec<i64>,
+    /// Currency of the cash account.
+    pub(crate) base_currency: Currency,
+    /// Ticker quoting each foreign currency in the base currency.
+    pub(crate) fx: Vec<(Currency, Ticker)>,
+    /// Fraction of the converted amount paid on every foreign trade.
+    pub(crate) fx_fee: f64,
+    /// Fees of the trades
+    pub(crate) fee: Fee,
+    pub(crate) date_range: DateRange,
+    pub(crate) interval: Interval,
+    pub(crate) initial_cash: f64,
+    pub(crate) slippage: f64,
+    pub(crate) margin: Option<Margin>,
+    pub(crate) volume_limit: Option<f64>,
+    pub(crate) warmup: Warmup,
+    pub(crate) data_policy: DataPolicy,
+    pub(crate) fractional: bool,
+    pub(crate) fit_to_cash: bool,
+    /// Current time for dropping unfinished bars. `None` reads the clock.
+    pub(crate) now: Option<i64>,
+}
+
+impl Config {
+    /// Settings with [`DEFAULT_CASH`] in USD, a cash account, no slippage,
+    /// no warm-up and [`DataPolicy::Strict`].
+    pub fn new<S: AsRef<str>>(
+        tickers: impl IntoIterator<Item = S>,
+        fee: Fee,
+        date_range: DateRange,
+        interval: Interval,
+    ) -> Self {
+        let ticker: Vec<Ticker> = tickers.into_iter().map(|t| intern(t.as_ref())).collect();
+        let n = ticker.len();
+        Self {
+            ticker,
+            reference: vec![false; n],
+            currency: vec!["USD"; n],
+            session_offset: vec![0; n],
+            base_currency: "USD",
+            fx: Vec::new(),
+            fx_fee: 0.0,
+            fee,
+            date_range,
+            interval,
+            initial_cash: DEFAULT_CASH,
+            slippage: 0.0,
+            margin: None,
+            volume_limit: None,
+            warmup: Warmup::None,
+            data_policy: DataPolicy::Strict,
+            fractional: false,
+            fit_to_cash: false,
+            now: None,
+        }
+    }
+
+    /// Sets the starting cash.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `cash` is negative or not finite.
+    pub fn with_cash(mut self, cash: f64) -> Self {
+        assert!(
+            cash.is_finite() && cash >= 0.0,
+            "cash must be finite and >= 0"
+        );
+        self.initial_cash = cash;
+        self
+    }
+
+    /// Sets the slippage, as a fraction of the price: `0.001` makes buys
+    /// fill 0.1% higher and sells 0.1% lower. It applies to market, stop and
+    /// trailing-stop fills. Limit fills never get a worse price than the limit.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slippage` is not in `[0, 1)`.
+    pub fn with_slippage(mut self, slippage: f64) -> Self {
+        assert!((0.0..1.0).contains(&slippage), "slippage must be in [0, 1)");
+        self.slippage = slippage;
+        self
+    }
+
+    /// Adds data-only tickers, e.g. an index for
+    /// [`Indicator::of`](crate::indicator::Indicator::of) or an FX rate.
+    /// Rules never run on them, and orders on them are rejected.
+    pub fn with_references<S: AsRef<str>>(mut self, tickers: impl IntoIterator<Item = S>) -> Self {
+        for t in tickers {
+            self.add_reference(intern(t.as_ref()));
+        }
+        self
+    }
+
+    /// Sets the currency of the cash account (default `"USD"`). Tickers
+    /// whose currency was not set follow it.
+    pub fn with_base_currency(mut self, currency: &str) -> Self {
+        let currency = intern(currency);
+        for (c, _) in self.currency.iter_mut().zip(&self.reference) {
+            if *c == self.base_currency {
+                *c = currency;
+            }
+        }
+        self.base_currency = currency;
+        self
+    }
+
+    /// Sets the currency `ticker` trades in. Trades are converted to the
+    /// base currency at the rate of [`with_fx`](Self::with_fx).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `ticker` is not in the config.
+    pub fn with_currency(mut self, ticker: &str, currency: &str) -> Self {
+        let i = self.index(ticker).expect("with_currency: unknown ticker");
+        self.currency[i] = intern(currency);
+        self
+    }
+
+    /// Uses the close of `ticker` as the price of one unit of `currency`
+    /// in the base currency, e.g. `.with_fx("EUR", "EURUSD=X")` for a USD
+    /// account. The ticker is added as a reference if needed.
+    pub fn with_fx(mut self, currency: &str, ticker: &str) -> Self {
+        let (currency, ticker) = (intern(currency), intern(ticker));
+        self.add_reference(ticker);
+        self.fx.retain(|(c, _)| *c != currency);
+        self.fx.push((currency, ticker));
+        self
+    }
+
+    /// Sets the local time of `ticker`'s exchange, e.g. `UtcOffset::from_hms(10, 0, 0)`
+    /// for Sydney. Daily and weekly bars then go to the slot of their local
+    /// trading date (see [`Interval::slot_at`]), and `Day` orders expire at
+    /// the end of the local date. Default UTC, which is right for the
+    /// Americas, Europe and most of Asia. A fixed offset is enough even with
+    /// daylight saving time, since sessions are far from local midnight.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `ticker` is not in the config.
+    pub fn with_session_offset(mut self, ticker: &str, offset: time::UtcOffset) -> Self {
+        let i = self
+            .index(ticker)
+            .expect("with_session_offset: unknown ticker");
+        self.session_offset[i] = i64::from(offset.whole_seconds());
+        self
+    }
+
+    /// Sets the fee on currency conversion, as a fraction of the converted
+    /// amount, paid in the base currency on every foreign trade.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `fee` is not in `[0, 1)`.
+    pub fn with_fx_fee(mut self, fee: f64) -> Self {
+        assert!((0.0..1.0).contains(&fee), "fx fee must be in [0, 1)");
+        self.fx_fee = fee;
+        self
+    }
+
+    /// Uses a margin account: short selling and leverage are allowed.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless `0 < maintenance <= initial <= 1` and the rates are
+    /// finite and not negative.
+    pub fn with_margin(mut self, margin: Margin) -> Self {
+        assert!(
+            0.0 < margin.maintenance
+                && margin.maintenance <= margin.initial
+                && margin.initial <= 1.0,
+            "margin needs 0 < maintenance <= initial <= 1"
+        );
+        assert!(
+            [margin.interest_rate, margin.borrow_rate]
+                .iter()
+                .all(|r| r.is_finite() && *r >= 0.0),
+            "margin rates must be finite and >= 0"
+        );
+        self.margin = Some(margin);
+        self
+    }
+
+    /// Caps each fill at `fraction` of the bar's volume. Orders bigger than
+    /// that fill over several bars (see [`TimeInForce`](crate::backtest::order::TimeInForce)).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `fraction` is not in `(0, 1]`.
+    pub fn with_volume_limit(mut self, fraction: f64) -> Self {
+        assert!(
+            fraction > 0.0 && fraction <= 1.0,
+            "volume limit must be in (0, 1]"
+        );
+        self.volume_limit = Some(fraction);
+        self
+    }
+
+    /// Loads history before the start date. See [`Warmup`].
+    pub fn with_warmup(mut self, warmup: Warmup) -> Self {
+        self.warmup = warmup;
+        self
+    }
+
+    /// Sets what happens to bad bars. See [`DataPolicy`].
+    pub fn with_data_policy(mut self, policy: DataPolicy) -> Self {
+        self.data_policy = policy;
+        self
+    }
+
+    /// Allows fractional shares in the sizing helpers
+    /// ([`Ctx::buy_value`](crate::backtest::Ctx::buy_value) and others) and
+    /// in [`with_fit_to_cash`](Self::with_fit_to_cash). Off by default:
+    /// they round down to whole shares. Orders with a fractional quantity
+    /// are always accepted.
+    pub fn with_fractional_shares(mut self, fractional: bool) -> Self {
+        self.fractional = fractional;
+        self
+    }
+
+    /// When an order cannot be paid in full (cash, or initial margin), fill
+    /// the largest quantity that can be, instead of rejecting it. The rest
+    /// leaves the book as [`UnfilledReason::InsufficientFunds`](crate::backtest::order::UnfilledReason::InsufficientFunds)
+    /// or `InsufficientMargin`. In a cash account, a sale bigger than the
+    /// position sells the position. Off by default.
+    pub fn with_fit_to_cash(mut self, fit: bool) -> Self {
+        self.fit_to_cash = fit;
+        self
+    }
+
+    /// Sets the trading fees.
+    pub fn with_fee(mut self, fee: Fee) -> Self {
+        self.fee = fee;
+        self
+    }
+
+    /// Whether `other` loads and prepares the same data as `self`: same
+    /// tickers, references, currencies, exchange rates, session offsets,
+    /// date range, interval, warm-up and data policy. Costs, margin and
+    /// sizing may differ.
+    pub fn same_data(&self, other: &Config) -> bool {
+        self.ticker == other.ticker
+            && self.reference == other.reference
+            && self.currency == other.currency
+            && self.base_currency == other.base_currency
+            && self.fx == other.fx
+            && self.session_offset == other.session_offset
+            && self.date_range == other.date_range
+            && self.interval == other.interval
+            && self.warmup == other.warmup
+            && self.data_policy == other.data_policy
+            && self.now == other.now
+    }
+
+    /// Every ticker, in id order: traded ones, then references.
+    pub fn tickers(&self) -> &[Ticker] {
+        &self.ticker
+    }
+
+    /// Whether `ticker` is data only.
+    pub fn is_reference(&self, ticker: TickerId) -> bool {
+        self.reference.get(ticker.0).copied().unwrap_or(false)
+    }
+
+    /// First instant of data to load: the start date minus the warm-up.
+    #[cfg_attr(not(feature = "yahoo"), allow(dead_code))]
+    pub(crate) fn load_start(&self) -> i64 {
+        let start = self.date_range.start.unix_timestamp();
+        match self.warmup {
+            Warmup::None => start,
+            Warmup::Duration(d) => start - d.whole_seconds(),
+            // Calendar time that surely holds `n` bars: weekends and
+            // holidays for daily bars, closed hours for intraday bars.
+            Warmup::Bars(n) => {
+                let factor = match self.interval {
+                    Interval::W1 => 1.2,
+                    Interval::D1 => 1.6,
+                    _ => 6.0,
+                };
+                let span = n as f64 * self.interval.seconds() as f64 * factor;
+                start - span as i64 - 7 * 86_400
+            }
+        }
+    }
+
+    fn index(&self, ticker: &str) -> Option<usize> {
+        self.ticker.iter().position(|&t| t == ticker)
+    }
+
+    fn add_reference(&mut self, ticker: Ticker) {
+        if self.index(ticker).is_none() {
+            self.ticker.push(ticker);
+            self.reference.push(true);
+            self.currency.push(self.base_currency);
+            self.session_offset.push(0);
+        }
+    }
+}

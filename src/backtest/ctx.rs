@@ -1,0 +1,365 @@
+//! What a rule sees and can do on one bar.
+
+use crate::backtest::config::{Config, Ticker, TickerId};
+use crate::backtest::fill::{Legs, Pending};
+use crate::backtest::order::{Bracket, Modify, OpenOrder, Order, OrderId, Side};
+use crate::data::{Bar, BarData};
+use crate::portfolio::Portfolio;
+
+/// Slack, in seconds, when comparing [`Bar::known_at`] across tickers, so
+/// data sources reporting the same bar a few seconds apart still see each
+/// other.
+pub const KNOWN_AT_TOLERANCE: i64 = 60;
+
+/// What a rule asked for during one step. Applied in order once every
+/// ticker has decided, and withdrawn if the rule fails.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Action {
+    /// Add an order to the book.
+    Submit {
+        id: OrderId,
+        order: Order,
+        legs: Option<Legs>,
+    },
+    /// Remove one open order.
+    Cancel(OrderId),
+    /// Remove every open order of a ticker.
+    CancelAll(TickerId),
+    /// Change one open order.
+    Modify(OrderId, Modify),
+}
+
+/// What a rule sees on one bar: one ticker, one slot, read only.
+///
+/// Everything here is as of the close of the current slot. Every ticker's
+/// rules on a slot see the same portfolio and the same open orders.
+/// [`Rule`](crate::rule::Rule)s get a `View`; [`Payable`](crate::rule::Payable)s
+/// get a [`Ctx`], which derefs to it and can also trade.
+pub struct View<'a> {
+    timestamp: i64,
+    ticker: TickerId,
+    config: &'a Config,
+    names: &'a [Ticker],
+    fx: &'a [Option<f64>],
+    data: &'a [Vec<Bar>],
+    cursors: &'a [usize],
+    /// Bars of the current ticker so far, computed once.
+    own: &'a [Bar],
+    portfolio: &'a Portfolio,
+    pending: &'a [Pending],
+}
+
+/// What a [`Payable`](crate::rule::Payable) gets: the [`View`] (through
+/// `Deref`), plus orders.
+///
+/// What it submits, cancels or modifies is applied after every ticker has
+/// decided, and orders fill from the next bar on, so the order in which
+/// tickers run does not change results.
+pub struct Ctx<'a> {
+    view: View<'a>,
+    actions: &'a mut Vec<Action>,
+    next_id: &'a mut OrderId,
+}
+
+impl<'a> std::ops::Deref for Ctx<'a> {
+    type Target = View<'a>;
+
+    fn deref(&self) -> &View<'a> {
+        &self.view
+    }
+}
+
+impl<'a> View<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        timestamp: i64,
+        ticker: TickerId,
+        config: &'a Config,
+        fx: &'a [Option<f64>],
+        data: &'a [Vec<Bar>],
+        cursors: &'a [usize],
+        portfolio: &'a Portfolio,
+        pending: &'a [Pending],
+    ) -> Self {
+        let own = match (data.get(ticker.0), cursors.get(ticker.0)) {
+            (Some(bars), Some(&n)) => bars.get(..n).unwrap_or_default(),
+            _ => &[],
+        };
+        Self {
+            timestamp,
+            ticker,
+            config,
+            names: &config.ticker,
+            fx,
+            data,
+            cursors,
+            own,
+            portfolio,
+            pending,
+        }
+    }
+
+    /// Current slot, UTC seconds.
+    pub fn timestamp(&self) -> i64 {
+        self.timestamp
+    }
+
+    /// Ticker this call is for.
+    pub fn ticker(&self) -> TickerId {
+        self.ticker
+    }
+
+    /// Symbol of [`ticker`](Self::ticker).
+    pub fn ticker_name(&self) -> Ticker {
+        self.name(self.ticker).unwrap_or_default()
+    }
+
+    /// Bars of the current ticker, oldest first, warm-up included. The last
+    /// one is the current bar. Only real bars: a slot where this ticker had
+    /// no bar is absent, not filled in.
+    pub fn series(&self) -> &'a [Bar] {
+        self.own
+    }
+
+    /// Current bar.
+    pub fn bar(&self) -> Option<&'a Bar> {
+        self.own.last()
+    }
+
+    /// Bars of any ticker that were complete when the current ticker's
+    /// bar was (see [`Bar::known_at`], with [`KNOWN_AT_TOLERANCE`] for
+    /// timestamp jitter). For the current ticker, all its bars so far.
+    ///
+    /// Tickers on the same exchange see each other's current bar. A
+    /// European rule does not see the same day's US bar, which closes
+    /// later; a US rule sees the European one.
+    pub fn series_of(&self, ticker: TickerId) -> &'a [Bar] {
+        let bars = self.raw_series(ticker);
+        if ticker == self.ticker {
+            return bars;
+        }
+        let Some(now) = self.bar().map(Bar::known_at) else {
+            return bars;
+        };
+        let visible = bars.partition_point(|b| b.known_at() <= now + KNOWN_AT_TOLERANCE);
+        bars.get(..visible).unwrap_or_default()
+    }
+
+    /// Bars of a ticker up to the current slot, regardless of when they
+    /// were complete.
+    fn raw_series(&self, ticker: TickerId) -> &'a [Bar] {
+        let data: &'a [Vec<Bar>] = self.data;
+        match (data.get(ticker.0), self.cursors.get(ticker.0)) {
+            (Some(bars), Some(&n)) => bars.get(..n).unwrap_or_default(),
+            _ => &[],
+        }
+    }
+
+    /// Id of a ticker symbol, if the config lists it.
+    pub fn ticker_id(&self, name: &str) -> Option<TickerId> {
+        self.names.iter().position(|&n| n == name).map(TickerId)
+    }
+
+    /// Symbol of a ticker id.
+    pub fn name(&self, ticker: TickerId) -> Option<Ticker> {
+        self.names.get(ticker.0).copied()
+    }
+
+    /// Every ticker in the config, references included, in id order.
+    pub fn tickers(&self) -> impl Iterator<Item = (TickerId, Ticker)> + 'a {
+        let names: &'a [Ticker] = self.names;
+        names.iter().enumerate().map(|(i, &n)| (TickerId(i), n))
+    }
+
+    /// Cash and positions, as of the close of the current slot.
+    pub fn portfolio(&self) -> &'a Portfolio {
+        self.portfolio
+    }
+
+    /// Orders of the current ticker waiting in the book, submitted on
+    /// earlier slots.
+    pub fn pending_orders(&self) -> impl Iterator<Item = OpenOrder> + 'a {
+        self.all_pending_orders().filter({
+            let ticker = self.ticker;
+            move |o| o.order.ticker == ticker
+        })
+    }
+
+    /// Orders of every ticker waiting in the book.
+    pub fn all_pending_orders(&self) -> impl Iterator<Item = OpenOrder> + 'a {
+        let pending: &'a [Pending] = self.pending;
+        pending.iter().map(Pending::view)
+    }
+
+    /// Price of one unit of `ticker`'s currency in the base currency, as of
+    /// the current close. 1 for base-currency tickers. `None` before the
+    /// first exchange rate bar.
+    pub fn fx(&self, ticker: TickerId) -> Option<f64> {
+        self.fx.get(ticker.0).copied().flatten()
+    }
+
+    /// Shares of `ticker` worth `value` in the base currency at its last
+    /// close, rounded toward zero to whole shares unless
+    /// [`Config::with_fractional_shares`](crate::backtest::Config::with_fractional_shares).
+    /// Negative for a negative value. 0 without a price or exchange rate.
+    pub fn shares_for(&self, ticker: TickerId, value: f64) -> f64 {
+        let price = self.series_of(ticker).last().map(|b| b.close());
+        match (price, self.fx(ticker)) {
+            (Some(price), Some(fx)) if price > 0.0 && fx > 0.0 => self.round(value / (price * fx)),
+            _ => 0.0,
+        }
+    }
+
+    /// Shares to trade so that hitting a stop `stop_distance` away (in the
+    /// instrument's currency) loses `risk` in the base currency. Rounded
+    /// like [`shares_for`](Self::shares_for). 0 for a distance of 0.
+    pub fn risk_size(&self, risk: f64, stop_distance: f64) -> f64 {
+        match self.fx(self.ticker) {
+            Some(fx) if stop_distance > 0.0 && fx > 0.0 => self.round(risk / (stop_distance * fx)),
+            _ => 0.0,
+        }
+    }
+
+    /// Rounds a quantity toward zero to whole shares, unless fractional
+    /// shares are allowed.
+    fn round(&self, quantity: f64) -> f64 {
+        if !quantity.is_finite() {
+            0.0
+        } else if self.config.fractional {
+            quantity
+        } else {
+            quantity.trunc()
+        }
+    }
+}
+
+impl<'a> Ctx<'a> {
+    pub(crate) fn new(
+        view: View<'a>,
+        actions: &'a mut Vec<Action>,
+        next_id: &'a mut OrderId,
+    ) -> Self {
+        Self {
+            view,
+            actions,
+            next_id,
+        }
+    }
+
+    /// The read-only part, for calling [`Rule`](crate::rule::Rule)s.
+    pub fn view(&self) -> &View<'a> {
+        &self.view
+    }
+
+    /// Submits an order and returns its id. It can fill from the next bar
+    /// of its ticker on.
+    ///
+    /// If this rule, or a rule that contains it, ends up failing, the order
+    /// is withdrawn (see [`Stop`](crate::rule::Stop)) and the id is unused.
+    pub fn submit(&mut self, order: Order) -> OrderId {
+        self.push_submit(order, None)
+    }
+
+    /// Submits an entry order with exit orders attached, and returns the
+    /// entry's id. See [`Bracket`].
+    pub fn submit_bracket(&mut self, bracket: Bracket) -> OrderId {
+        let legs = Legs {
+            take_profit: bracket.take_profit,
+            stop_loss: bracket.stop_loss,
+        };
+        self.push_submit(bracket.entry, Some(legs))
+    }
+
+    /// Market buy of the current ticker.
+    pub fn buy(&mut self, quantity: f64) -> OrderId {
+        self.submit(Order::market(self.ticker, Side::Buy, quantity))
+    }
+
+    /// Market sell of the current ticker. Beyond the position held, it
+    /// opens a short (margin accounts only).
+    pub fn sell(&mut self, quantity: f64) -> OrderId {
+        self.submit(Order::market(self.ticker, Side::Sell, quantity))
+    }
+
+    /// Cancels an open order. Ignored if it already left the book.
+    pub fn cancel(&mut self, id: OrderId) {
+        self.actions.push(Action::Cancel(id));
+    }
+
+    /// Cancels every open order of the current ticker, including the ones
+    /// submitted earlier in this call.
+    pub fn cancel_all(&mut self) {
+        self.actions.push(Action::CancelAll(self.ticker));
+    }
+
+    /// Changes an open order. Ignored if it already left the book; reported
+    /// as [`Event::ModifyRejected`](crate::result::Event::ModifyRejected)
+    /// if the change is invalid.
+    pub fn modify(&mut self, id: OrderId, change: Modify) {
+        self.actions.push(Action::Modify(id, change));
+    }
+
+    /// Cancels every open order of the current ticker, including bracket
+    /// exits, and sends a market order that makes the position flat.
+    /// Returns that order's id, or `None` if already flat.
+    pub fn close_position(&mut self) -> Option<OrderId> {
+        self.cancel_all();
+        let quantity = self.portfolio.position(self.ticker).quantity();
+        if quantity > 0.0 {
+            Some(self.sell(quantity))
+        } else if quantity < 0.0 {
+            Some(self.buy(-quantity))
+        } else {
+            None
+        }
+    }
+
+    /// Market buy of `value` (base currency) of the current ticker.
+    /// `None` if that rounds to no share.
+    pub fn buy_value(&mut self, value: f64) -> Option<OrderId> {
+        let quantity = self.shares_for(self.ticker, value);
+        (quantity > 0.0).then(|| self.buy(quantity))
+    }
+
+    /// Market buy of `fraction` of the equity in the current ticker, e.g.
+    /// `0.1` for 10%. `None` if that rounds to no share.
+    pub fn buy_percent(&mut self, fraction: f64) -> Option<OrderId> {
+        self.buy_value(self.portfolio.equity() * fraction)
+    }
+
+    /// Market order that brings the current ticker to `fraction` of the
+    /// equity: `0.2` for a 20% long, `-0.1` for a 10% short, `0.0` to go
+    /// flat. Open orders are not counted; cancel them first if needed.
+    /// `None` if already at the target, to the nearest share.
+    pub fn target_percent(&mut self, fraction: f64) -> Option<OrderId> {
+        let target = self.shares_for(self.ticker, self.portfolio.equity() * fraction);
+        let delta = target - self.portfolio.position(self.ticker).quantity();
+        let delta = self.round(delta);
+        if delta > 0.0 {
+            Some(self.buy(delta))
+        } else if delta < 0.0 {
+            Some(self.sell(-delta))
+        } else {
+            None
+        }
+    }
+
+    /// Actions so far in this step. Save it before running a sub-rule, then
+    /// pass it to [`truncate_orders`](Self::truncate_orders) to withdraw
+    /// what that sub-rule asked for.
+    pub fn orders_len(&self) -> usize {
+        self.actions.len()
+    }
+
+    /// Withdraws the actions after `mark` in this step.
+    pub fn truncate_orders(&mut self, mark: usize) {
+        self.actions.truncate(mark);
+    }
+
+    fn push_submit(&mut self, order: Order, legs: Option<Legs>) -> OrderId {
+        let id = *self.next_id;
+        *self.next_id += 1;
+        self.actions.push(Action::Submit { id, order, legs });
+        id
+    }
+}

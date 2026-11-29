@@ -1,0 +1,1114 @@
+//! Technical indicators, and rules that compare them.
+//!
+//! An [`Indicator`] reads a bar series and returns its value at the last bar.
+//! Indicators are stateless: each call recomputes from `series`, so one
+//! indicator gives correct values for every ticker.
+//!
+//! Indicators compose:
+//!
+//! ```ignore
+//! Source::Close.above(Sma::new(200))                 // compare two indicators
+//! Sma::new(10).on(Rsi::default())                    // indicator of an indicator
+//! Ema::new(12).minus(Ema::new(26))                   // arithmetic
+//! Bollinger::default().map(move |b| b.upper * k)     // closures may capture
+//! Macd::default().map(|m| m.macd)
+//!     .crosses_above(Macd::default().map(|m| m.signal))
+//! ```
+//!
+//! # Writing your own indicator
+//!
+//! Implement [`Indicator::value`]. It receives every bar up to now, with
+//! every field readable through [`BarData`]. The other methods have
+//! working defaults. Override [`Indicator::history`] (and
+//! [`Indicator::tail`]) when your indicator naturally computes all bars in
+//! one pass, such as a running average: nesting it then stays fast.
+//!
+//! # Performance
+//!
+//! Before a run, the engine calls [`Rule::prepare`](crate::rule::Rule::prepare)
+//! once per ticker. Comparison rules use it to compute each side's
+//! [`history`](Indicator::history) once, into a [`Column`]; every bar then
+//! reads its value in O(1). Use a [`Column`] in your own rules the same way.
+
+pub mod adx;
+pub mod atr;
+pub mod bollinger;
+pub mod cci;
+pub mod donchian;
+pub mod ema;
+pub mod keltner;
+pub mod macd;
+pub mod mfi;
+pub mod obv;
+pub mod psar;
+pub mod roc;
+pub mod rsi;
+pub mod signal;
+pub mod sma;
+pub mod std_dev;
+pub mod stochastic;
+pub mod vwap;
+pub mod williams_r;
+pub mod wma;
+
+use std::any::Any;
+use std::collections::HashMap;
+use std::fmt;
+use std::ops::Deref;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+use crate::backtest::Ctx;
+use crate::backtest::config::{Ticker, TickerId};
+use crate::data::{Bar, BarData};
+use crate::rule::State;
+use signal::{Above, Below, CrossesAbove, CrossesBelow};
+
+/// Which value of a bar an indicator reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Source {
+    /// Opening price.
+    Open,
+    /// Highest price.
+    High,
+    /// Lowest price.
+    Low,
+    /// Closing price.
+    #[default]
+    Close,
+    /// Close adjusted for splits and dividends.
+    AdjClose,
+    /// Traded volume.
+    Volume,
+    /// `(high + low) / 2`.
+    Median,
+    /// `(high + low + close) / 3`.
+    Typical,
+}
+
+impl Source {
+    /// Reads this value from `bar`.
+    pub fn read(self, bar: &Bar) -> f64 {
+        match self {
+            Source::Open => bar.open(),
+            Source::High => bar.high(),
+            Source::Low => bar.low(),
+            Source::Close => bar.close(),
+            Source::AdjClose => bar.adjclose(),
+            Source::Volume => bar.volume() as f64,
+            Source::Median => (bar.high() + bar.low()) / 2.0,
+            Source::Typical => (bar.high() + bar.low() + bar.close()) / 3.0,
+        }
+    }
+
+    /// Reads this value from every bar of `series`.
+    pub fn values(self, series: &[Bar]) -> Vec<f64> {
+        series.iter().map(|b| self.read(b)).collect()
+    }
+}
+
+/// Every ticker's bars in a run, for indicators that read other tickers
+/// (see [`Indicator::of`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Market<'a> {
+    names: &'a [Ticker],
+    data: &'a [Vec<Bar>],
+    memos: &'a [Memo],
+}
+
+impl<'a> Market<'a> {
+    /// A market of `names[i]` with bars `data[i]`. The engine builds one
+    /// for every run; build your own to test indicators that read other
+    /// tickers:
+    ///
+    /// ```
+    /// use woulda::indicator::{Indicator, Market, Source};
+    /// # use woulda::data::{Bar, BarData};
+    /// # struct C(i64, f64);
+    /// # impl BarData for C {
+    /// #     fn timestamp(&self) -> i64 { self.0 }
+    /// #     fn open(&self) -> f64 { self.1 } fn high(&self) -> f64 { self.1 }
+    /// #     fn low(&self) -> f64 { self.1 } fn close(&self) -> f64 { self.1 }
+    /// #     fn adjclose(&self) -> f64 { self.1 } fn volume(&self) -> u64 { 0 }
+    /// # }
+    /// # let bars = |p: f64| -> Vec<Bar> { (0..3).map(|d| C(d * 86_400, p).to_bar()).collect() };
+    /// let names = ["AAPL", "SPY"];
+    /// let data = vec![bars(10.0), bars(400.0)];
+    /// let market = Market::new(&names, &data);
+    /// let aapl = market.series(market.id("AAPL").unwrap()).unwrap();
+    /// assert_eq!(Source::Close.of("SPY").value_in(&aapl), Some(400.0));
+    /// ```
+    pub fn new(names: &'a [Ticker], data: &'a [Vec<Bar>]) -> Self {
+        Self {
+            names,
+            data,
+            memos: &[],
+        }
+    }
+
+    /// Shares computations through `memos[i]` for ticker `i`.
+    pub fn with_memos(mut self, memos: &'a [Memo]) -> Self {
+        self.memos = memos;
+        self
+    }
+
+    /// Id of a ticker symbol, if the run has it.
+    pub fn id(&self, name: &str) -> Option<TickerId> {
+        self.names.iter().position(|&n| n == name).map(TickerId)
+    }
+
+    /// Every bar of one ticker, with this market attached.
+    pub fn series(&self, ticker: TickerId) -> Option<Series<'a>> {
+        Some(Series {
+            bars: self.data.get(ticker.0)?,
+            market: Some(*self),
+            memo: self.memos.get(ticker.0),
+        })
+    }
+}
+
+/// One ticker's bars, plus the market they belong to when available.
+///
+/// Derefs to `[Bar]`, so it reads like a slice. Indicators receive it in
+/// [`Indicator::history`] and pass it on to their inputs, which is how
+/// [`Indicator::of`] reaches other tickers from deep inside a formula.
+#[derive(Debug, Clone, Copy)]
+pub struct Series<'a> {
+    bars: &'a [Bar],
+    market: Option<Market<'a>>,
+    memo: Option<&'a Memo>,
+}
+
+/// Histories already computed for one ticker, by [`Indicator::key`].
+///
+/// The engine keeps one per ticker for a whole run (and for every run of
+/// a [`sweep`](crate::backtest::Engine::sweep)), so an indicator used by
+/// several rules, several sweep variants, or through
+/// [`of`](Indicator::of) from other tickers is computed once. Safe to share
+/// between threads.
+#[derive(Default)]
+pub struct Memo(Mutex<HashMap<MemoKey, Arc<dyn Any + Send + Sync>>>);
+
+/// Indicator type name and [`Indicator::key`].
+type MemoKey = (&'static str, String);
+
+impl fmt::Debug for Memo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let entries = self.0.lock().unwrap_or_else(PoisonError::into_inner).len();
+        f.debug_struct("Memo").field("entries", &entries).finish()
+    }
+}
+
+/// History of an indicator: one value per bar, shared without copying.
+pub type History<T> = Arc<Vec<Option<T>>>;
+
+/// `indicator.history(series)`, computed once per ticker and key when the
+/// series carries a [`Memo`] and the indicator has a [`key`](Indicator::key).
+/// Indicators call this on their inputs instead of `history`. A hit costs
+/// one key and no copy.
+pub fn cached_history<I: Indicator>(indicator: &I, series: &Series<'_>) -> History<I::Output> {
+    match indicator.key() {
+        Some(key) => memoize(series, std::any::type_name::<I>(), key, || {
+            indicator.history(series)
+        }),
+        None => Arc::new(indicator.history(series)),
+    }
+}
+
+/// `compute()`, shared through the series' [`Memo`] under `(kind, key)`:
+/// computed once per ticker, even when threads ask at the same time.
+/// Without a memo, computed every time. `kind` must decide the value's type.
+pub fn memoize<T: Send + Sync + 'static>(
+    series: &Series<'_>,
+    kind: &'static str,
+    key: String,
+    compute: impl FnOnce() -> T,
+) -> Arc<T> {
+    let Some(memo) = series.memo else {
+        return Arc::new(compute());
+    };
+    // Take (or create) the slot under the map lock, compute outside it.
+    // Threads asking for the same key while it is computed wait for it
+    // instead of computing it again.
+    let slot = memo
+        .0
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry((kind, key))
+        .or_insert_with(|| Arc::new(OnceLock::<Arc<T>>::new()))
+        .clone();
+    match slot.downcast::<OnceLock<Arc<T>>>() {
+        Ok(slot) => Arc::clone(slot.get_or_init(|| Arc::new(compute()))),
+        // `kind` decides the type, so this does not happen.
+        Err(_) => Arc::new(compute()),
+    }
+}
+
+impl<'a> Series<'a> {
+    /// Bars without a market. [`Indicator::of`] gives `None` on it.
+    pub fn new(bars: &'a [Bar]) -> Self {
+        Self {
+            bars,
+            market: None,
+            memo: None,
+        }
+    }
+
+    /// The same series, sharing computations through `memo`.
+    pub fn with_memo(mut self, memo: &'a Memo) -> Self {
+        self.memo = Some(memo);
+        self
+    }
+
+    /// The bars.
+    pub fn bars(&self) -> &'a [Bar] {
+        self.bars
+    }
+
+    /// The market, during a backtest.
+    pub fn market(&self) -> Option<Market<'a>> {
+        self.market
+    }
+}
+
+impl Deref for Series<'_> {
+    type Target = [Bar];
+
+    fn deref(&self) -> &[Bar] {
+        self.bars
+    }
+}
+
+impl<'a> From<&'a [Bar]> for Series<'a> {
+    fn from(bars: &'a [Bar]) -> Self {
+        Self::new(bars)
+    }
+}
+
+/// Binary operation used by [`Indicator::plus`] and the other arithmetic methods.
+pub type BinOp = fn(f64, f64) -> f64;
+
+/// A value computed from a bar series.
+pub trait Indicator {
+    /// Value type: `f64`, or a struct for multi-line indicators.
+    type Output: Copy + Send + Sync + 'static;
+
+    /// Value at the last bar of `series`.
+    /// `None` during warm-up or when the inputs hold non-finite values.
+    fn value(&self, series: &[Bar]) -> Option<Self::Output>;
+
+    /// Values at the last `n` bars, oldest first.
+    /// `None` unless all `n` values are defined.
+    ///
+    /// Window indicators such as [`sma::Sma`] read their input through this.
+    /// The default calls [`value`](Indicator::value) `n` times.
+    fn tail(&self, series: &[Bar], n: usize) -> Option<Vec<Self::Output>> {
+        let start = series.len().checked_sub(n)?;
+        (start + 1..=series.len())
+            .map(|end| self.value(series.get(..end)?))
+            .collect()
+    }
+
+    /// Value at every bar: element `i` is the value over `series[..=i]`.
+    ///
+    /// Running indicators such as [`ema::Ema`] read their input through this.
+    /// The default calls [`value`](Indicator::value) once per bar.
+    fn history(&self, series: &Series<'_>) -> Vec<Option<Self::Output>> {
+        (1..=series.len())
+            .map(|end| self.value(series.get(..end)?))
+            .collect()
+    }
+
+    /// Value at the last bar of a [`Series`], which may carry a [`Market`]:
+    /// unlike [`value`](Indicator::value), this works for indicators that
+    /// read other tickers ([`of`](Indicator::of)). Costs a full
+    /// [`history`](Indicator::history).
+    fn value_in(&self, series: &Series<'_>) -> Option<Self::Output> {
+        self.history(series).pop().flatten()
+    }
+
+    /// Value at the bar before the last one.
+    fn prev_value(&self, series: &[Bar]) -> Option<Self::Output> {
+        self.value(series.split_last()?.1)
+    }
+
+    /// Identity for sharing computation: two indicators with the same key
+    /// (and type) must give the same history on the same bars. `None`
+    /// (the default) never shares. Built-in indicators return their
+    /// `Debug` text, unless they hold a closure.
+    fn key(&self) -> Option<String> {
+        None
+    }
+
+    /// Adds the tickers this indicator reads besides the current one (see
+    /// [`of`](Indicator::of)), so a backtest can reject unknown names
+    /// before it starts. Indicators with inputs must forward this call.
+    fn tickers(&self, out: &mut Vec<Ticker>) {
+        let _ = out;
+    }
+
+    /// This indicator computed on another ticker, e.g. a market filter
+    /// `Rsi::default().of("SPY").above(50.0)`, or relative strength
+    /// `Source::Close.divided_by(Source::Close.of("SPY"))`.
+    ///
+    /// On each bar, the value is the other ticker's value at its last bar
+    /// complete by then (see [`View::series_of`](crate::backtest::View::series_of)). Only available inside a backtest, where the
+    /// engine provides the [`Market`]: [`value`](Indicator::value) on plain
+    /// bars gives `None`. To test outside a backtest, build a [`Market`] and
+    /// use [`value_in`](Indicator::value_in). An unknown ticker gives `None` on every bar.
+    /// List data-only tickers with
+    /// [`Config::with_references`](crate::backtest::Config::with_references).
+    fn of(self, ticker: &str) -> Of<Self>
+    where
+        Self: Sized,
+    {
+        Of {
+            inner: self,
+            ticker: crate::backtest::config::intern(ticker),
+        }
+    }
+
+    /// Projects the output to one `f64`, e.g. `macd.map(|m| m.signal)`.
+    /// The closure may capture variables.
+    fn map<F>(self, f: F) -> Map<Self, F>
+    where
+        Self: Sized,
+        F: Fn(Self::Output) -> f64,
+    {
+        Map { inner: self, f }
+    }
+
+    /// Combines two indicators bar by bar with `f`,
+    /// e.g. `high.combine(low, |h, l| (h + l) / 2.0)`.
+    fn combine<B, F>(self, other: B, f: F) -> Combine<Self, B, F>
+    where
+        Self: Sized + Indicator<Output = f64>,
+        B: Indicator<Output = f64>,
+        F: Fn(f64, f64) -> f64,
+    {
+        Combine {
+            a: self,
+            b: other,
+            f,
+        }
+    }
+
+    /// `self + other`.
+    fn plus<B: Indicator<Output = f64>>(self, other: B) -> Combine<Self, B, BinOp>
+    where
+        Self: Sized + Indicator<Output = f64>,
+    {
+        self.combine(other, |a, b| a + b)
+    }
+
+    /// `self - other`, e.g. `Ema::new(12).minus(Ema::new(26))`.
+    fn minus<B: Indicator<Output = f64>>(self, other: B) -> Combine<Self, B, BinOp>
+    where
+        Self: Sized + Indicator<Output = f64>,
+    {
+        self.combine(other, |a, b| a - b)
+    }
+
+    /// `self * other`.
+    fn times<B: Indicator<Output = f64>>(self, other: B) -> Combine<Self, B, BinOp>
+    where
+        Self: Sized + Indicator<Output = f64>,
+    {
+        self.combine(other, |a, b| a * b)
+    }
+
+    /// `self / other`. Division by zero gives `None`.
+    fn divided_by<B: Indicator<Output = f64>>(self, other: B) -> Combine<Self, B, BinOp>
+    where
+        Self: Sized + Indicator<Output = f64>,
+    {
+        self.combine(other, |a, b| a / b)
+    }
+
+    /// Multiplies the value by `factor`, e.g. `Sma::new(20).on(Source::Volume).scale(2.0)`.
+    /// Same as `self.times(factor)`.
+    fn scale(self, factor: f64) -> Combine<Self, f64, BinOp>
+    where
+        Self: Sized + Indicator<Output = f64>,
+    {
+        self.times(factor)
+    }
+
+    /// Rule: passes while `self > other`.
+    fn above<B: Indicator<Output = f64>>(self, other: B) -> Above<Self, B>
+    where
+        Self: Sized + Indicator<Output = f64>,
+    {
+        Above::new(self, other)
+    }
+
+    /// Rule: passes while `self < other`.
+    fn below<B: Indicator<Output = f64>>(self, other: B) -> Below<Self, B>
+    where
+        Self: Sized + Indicator<Output = f64>,
+    {
+        Below::new(self, other)
+    }
+
+    /// Rule: passes on the bar where `self` goes from `<= other` to `> other`.
+    fn crosses_above<B: Indicator<Output = f64>>(self, other: B) -> CrossesAbove<Self, B>
+    where
+        Self: Sized + Indicator<Output = f64>,
+    {
+        CrossesAbove::new(self, other)
+    }
+
+    /// Rule: passes on the bar where `self` goes from `>= other` to `< other`.
+    fn crosses_below<B: Indicator<Output = f64>>(self, other: B) -> CrossesBelow<Self, B>
+    where
+        Self: Sized + Indicator<Output = f64>,
+    {
+        CrossesBelow::new(self, other)
+    }
+}
+
+/// A constant, e.g. the `30.0` in `rsi.below(30.0)`.
+impl Indicator for f64 {
+    type Output = f64;
+
+    fn key(&self) -> Option<String> {
+        Some(format!("{self:?}"))
+    }
+
+    fn value(&self, _series: &[Bar]) -> Option<f64> {
+        finite(*self)
+    }
+
+    fn tail(&self, series: &[Bar], n: usize) -> Option<Vec<f64>> {
+        if n > series.len() {
+            return None;
+        }
+        Some(vec![finite(*self)?; n])
+    }
+
+    fn history(&self, series: &Series<'_>) -> Vec<Option<f64>> {
+        vec![finite(*self); series.len()]
+    }
+}
+
+/// The raw bar value, e.g. `Source::Close.above(Sma::new(200))`.
+impl Indicator for Source {
+    type Output = f64;
+
+    fn key(&self) -> Option<String> {
+        Some(format!("{self:?}"))
+    }
+
+    fn value(&self, series: &[Bar]) -> Option<f64> {
+        finite(self.read(series.last()?))
+    }
+
+    fn tail(&self, series: &[Bar], n: usize) -> Option<Vec<f64>> {
+        last_n(series, n)?
+            .iter()
+            .map(|b| finite(self.read(b)))
+            .collect()
+    }
+
+    fn history(&self, series: &Series<'_>) -> Vec<Option<f64>> {
+        series.iter().map(|b| finite(self.read(b))).collect()
+    }
+}
+
+/// See [`Indicator::of`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Of<I> {
+    inner: I,
+    ticker: Ticker,
+}
+
+impl<I: Indicator> Indicator for Of<I> {
+    type Output = I::Output;
+
+    fn key(&self) -> Option<String> {
+        Some(format!("{}@{}", self.inner.key()?, self.ticker))
+    }
+
+    fn tickers(&self, out: &mut Vec<Ticker>) {
+        out.push(self.ticker);
+        self.inner.tickers(out);
+    }
+
+    /// Always `None`: plain bars carry no market. Use
+    /// [`value_in`](Indicator::value_in) with a [`Series`] from a [`Market`].
+    fn value(&self, _series: &[Bar]) -> Option<I::Output> {
+        None
+    }
+
+    fn history(&self, series: &Series<'_>) -> Vec<Option<I::Output>> {
+        let other = series.market().and_then(|m| m.series(m.id(self.ticker)?));
+        let Some(other) = other else {
+            return vec![None; series.len()];
+        };
+        let values = cached_history(&self.inner, &other);
+        // For each of our bars, the other ticker's last bar complete by then
+        // (same rule as `Ctx::series_of`).
+        let tolerance = crate::backtest::KNOWN_AT_TOLERANCE;
+        let mut seen = 0;
+        series
+            .iter()
+            .map(|bar| {
+                while other
+                    .get(seen)
+                    .is_some_and(|b| b.known_at() <= bar.known_at() + tolerance)
+                {
+                    seen += 1;
+                }
+                values.get(seen.checked_sub(1)?).copied().flatten()
+            })
+            .collect()
+    }
+}
+
+/// See [`Indicator::map`].
+#[derive(Clone, Copy)]
+pub struct Map<I, F> {
+    inner: I,
+    f: F,
+}
+
+impl<I: fmt::Debug, F> fmt::Debug for Map<I, F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Map")
+            .field("inner", &self.inner)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<I, F> Indicator for Map<I, F>
+where
+    I: Indicator,
+    F: Fn(I::Output) -> f64,
+{
+    type Output = f64;
+
+    // No `key`: the closure cannot be compared. Its input is still shared.
+    fn tickers(&self, out: &mut Vec<Ticker>) {
+        self.inner.tickers(out);
+    }
+
+    fn value(&self, series: &[Bar]) -> Option<f64> {
+        finite((self.f)(self.inner.value(series)?))
+    }
+
+    fn tail(&self, series: &[Bar], n: usize) -> Option<Vec<f64>> {
+        self.inner
+            .tail(series, n)?
+            .into_iter()
+            .map(|v| finite((self.f)(v)))
+            .collect()
+    }
+
+    fn history(&self, series: &Series<'_>) -> Vec<Option<f64>> {
+        cached_history(&self.inner, series)
+            .iter()
+            .map(|v| finite((self.f)((*v)?)))
+            .collect()
+    }
+}
+
+/// See [`Indicator::combine`].
+#[derive(Clone, Copy)]
+pub struct Combine<A, B, F> {
+    a: A,
+    b: B,
+    f: F,
+}
+
+impl<A: fmt::Debug, B: fmt::Debug, F> fmt::Debug for Combine<A, B, F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Combine")
+            .field("a", &self.a)
+            .field("b", &self.b)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<A, B, F> Indicator for Combine<A, B, F>
+where
+    A: Indicator<Output = f64>,
+    B: Indicator<Output = f64>,
+    F: Fn(f64, f64) -> f64,
+{
+    type Output = f64;
+
+    // No `key`: the closure cannot be compared. Its inputs are still shared.
+    fn tickers(&self, out: &mut Vec<Ticker>) {
+        self.a.tickers(out);
+        self.b.tickers(out);
+    }
+
+    fn value(&self, series: &[Bar]) -> Option<f64> {
+        finite((self.f)(self.a.value(series)?, self.b.value(series)?))
+    }
+
+    fn tail(&self, series: &[Bar], n: usize) -> Option<Vec<f64>> {
+        let a = self.a.tail(series, n)?;
+        let b = self.b.tail(series, n)?;
+        a.into_iter()
+            .zip(b)
+            .map(|(a, b)| finite((self.f)(a, b)))
+            .collect()
+    }
+
+    fn history(&self, series: &Series<'_>) -> Vec<Option<f64>> {
+        let a = cached_history(&self.a, series);
+        let b = cached_history(&self.b, series);
+        a.iter()
+            .zip(b.iter())
+            .map(|(a, b)| finite((self.f)((*a)?, (*b)?)))
+            .collect()
+    }
+}
+
+/// An indicator's value at every bar of one ticker, computed once.
+///
+/// Keep one in a rule's state, fill it in
+/// [`Rule::prepare`](crate::rule::Rule::prepare), and read it on each bar:
+///
+/// ```ignore
+/// fn prepare(&self, series: &Series, atr: &mut Column<f64>) {
+///     *atr = Column::compute(&Atr::default(), series);
+/// }
+/// fn execute_on_bar(&self, ctx: &mut Ctx, atr: &mut Column<f64>) -> ControlFlow<Stop> {
+///     let Some(atr) = atr.at(ctx) else { return ControlFlow::Break(Stop::Fail) };
+///     // ...
+/// }
+/// ```
+///
+/// Element `i` only depends on bars `0..=i` (see [`Indicator::history`]),
+/// so reading it on bar `i` is not look-ahead.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Column<T>(History<T>);
+
+impl<T> Default for Column<T> {
+    fn default() -> Self {
+        Self(Arc::new(Vec::new()))
+    }
+}
+
+impl<T> State for Column<T> {}
+
+impl<T: Copy> Column<T> {
+    /// Computes `indicator` at every bar of `series`.
+    pub fn compute<I: Indicator<Output = T>>(indicator: &I, series: &Series<'_>) -> Self {
+        Self(cached_history(indicator, series))
+    }
+
+    /// Value at the current bar of `ctx`.
+    pub fn at(&self, ctx: &Ctx) -> Option<T> {
+        self.get(ctx.series().len().checked_sub(1)?)
+    }
+
+    /// Value at the bar before the current one.
+    pub fn prev(&self, ctx: &Ctx) -> Option<T> {
+        self.get(ctx.series().len().checked_sub(2)?)
+    }
+
+    /// Value at bar `i`. `None` during warm-up, or past the end.
+    pub fn get(&self, i: usize) -> Option<T> {
+        self.0.get(i).copied().flatten()
+    }
+
+    /// `Some(value)` if bar `i` was computed, `None` if it is past the end
+    /// (for example when [`compute`](Self::compute) never ran).
+    pub fn cached(&self, i: usize) -> Option<Option<T>> {
+        self.0.get(i).copied()
+    }
+
+    /// Number of bars computed.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether nothing was computed.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// Upper, middle and lower lines of a channel indicator.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bands {
+    /// Upper line.
+    pub upper: f64,
+    /// Middle line.
+    pub middle: f64,
+    /// Lower line.
+    pub lower: f64,
+}
+
+// ---------------------------------------------------------------------------
+// Shared math. Every helper returns `None` (or skips) on non-finite results.
+// ---------------------------------------------------------------------------
+
+/// `Some(x)` if `x` is finite.
+pub fn finite(x: f64) -> Option<f64> {
+    x.is_finite().then_some(x)
+}
+
+/// The last `period` bars, or `None` if the series is shorter.
+pub fn last_n(series: &[Bar], period: usize) -> Option<&[Bar]> {
+    series.get(series.len().checked_sub(period)?..)
+}
+
+/// Arithmetic mean. `None` if empty or non-finite.
+pub fn mean(values: &[f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    finite(values.iter().sum::<f64>() / values.len() as f64)
+}
+
+/// Population standard deviation. `None` if empty or non-finite.
+pub fn std_dev(values: &[f64]) -> Option<f64> {
+    std_dev_around(values, mean(values)?)
+}
+
+/// Population standard deviation of `values` around their mean `m`, for
+/// callers that already have it.
+pub fn std_dev_around(values: &[f64], m: f64) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    let var = values.iter().map(|v| (v - m).powi(2)).sum::<f64>() / values.len() as f64;
+    finite(var.sqrt())
+}
+
+/// The values of an input history from its first defined value on.
+/// Later gaps become `NaN`, so they poison any running average after them.
+pub fn defined(history: &[Option<f64>]) -> Vec<f64> {
+    let start = history
+        .iter()
+        .position(Option::is_some)
+        .unwrap_or(history.len());
+    history
+        .get(start..)
+        .unwrap_or_default()
+        .iter()
+        .map(|v| v.unwrap_or(f64::NAN))
+        .collect()
+}
+
+/// Left-pads `values` with `None` up to `len`, so the last value lines up
+/// with the last bar. Builds the result of [`Indicator::history`].
+pub fn pad<T, I>(len: usize, values: I) -> Vec<Option<T>>
+where
+    I: IntoIterator<Item = Option<T>>,
+    I::IntoIter: ExactSizeIterator,
+{
+    let values = values.into_iter();
+    let lead = len.saturating_sub(values.len());
+    // One allocation, no copy: the leading gaps, then the values.
+    let mut out = Vec::with_capacity(lead + values.len());
+    out.extend((0..lead).map(|_| None));
+    out.extend(values);
+    out
+}
+
+/// `f` over each full window of `period` values of `history`.
+/// `None` where the window is not full yet or holds a gap.
+/// Builds [`Indicator::history`] for window indicators in `O(n * period)`.
+pub fn window_history<T>(
+    history: &[Option<f64>],
+    period: usize,
+    f: impl Fn(&[f64]) -> Option<T>,
+) -> Vec<Option<T>> {
+    // Values side by side (gaps as 0, never read), and the number of gaps
+    // before each bar: a window is complete when no gap falls inside it,
+    // and is then passed to `f` as a slice, without copying.
+    let values: Vec<f64> = history.iter().map(|v| v.unwrap_or(0.0)).collect();
+    let mut gaps = Vec::with_capacity(history.len() + 1);
+    gaps.push(0usize);
+    for v in history {
+        gaps.push(gaps[gaps.len() - 1] + usize::from(v.is_none()));
+    }
+    (0..history.len())
+        .map(|i| {
+            let start = (i + 1).checked_sub(period)?;
+            if gaps[i + 1] != gaps[start] {
+                return None;
+            }
+            f(values.get(start..=i)?)
+        })
+        .collect()
+}
+
+/// The last `n` values of a history, all defined. Implements
+/// [`Indicator::tail`] for indicators that override [`Indicator::history`].
+pub fn tail_of<T: Copy>(history: &[Option<T>], n: usize) -> Option<Vec<T>> {
+    history
+        .get(history.len().checked_sub(n)?..)?
+        .iter()
+        .copied()
+        .collect()
+}
+
+/// Exponential smoothing with factor `alpha`, seeded with the mean of the
+/// first `period` values.
+///
+/// Output `i` is the smoothed value at input `i + period - 1`, so the output
+/// is `period - 1` shorter than the input. Empty if the input is shorter
+/// than `period`.
+pub fn smooth_series(values: &[f64], period: usize, alpha: f64) -> Vec<f64> {
+    if period == 0 || values.len() < period {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(values.len() - period + 1);
+    let mut acc = values[..period].iter().sum::<f64>() / period as f64;
+    out.push(acc);
+    for &v in &values[period..] {
+        acc += alpha * (v - acc);
+        out.push(acc);
+    }
+    out
+}
+
+/// EMA series: [`smooth_series`] with `alpha = 2 / (period + 1)`.
+pub fn ema_series(values: &[f64], period: usize) -> Vec<f64> {
+    smooth_series(values, period, 2.0 / (period as f64 + 1.0))
+}
+
+/// Wilder's smoothing (RMA), used by RSI, ATR and ADX:
+/// [`smooth_series`] with `alpha = 1 / period`.
+pub fn wilder_series(values: &[f64], period: usize) -> Vec<f64> {
+    smooth_series(values, period, 1.0 / period as f64)
+}
+
+/// True range of each bar. The first bar has no previous close and uses
+/// `high - low`.
+///
+/// A non-finite high, low or previous close gives `NaN` for that bar.
+/// (`f64::max` alone would silently drop the `NaN`.)
+pub fn true_ranges(series: &[Bar]) -> Vec<f64> {
+    let mut prev_close: Option<f64> = None;
+    series
+        .iter()
+        .map(|b| {
+            let (h, l) = (b.high(), b.low());
+            let tr = match prev_close {
+                _ if !(h.is_finite() && l.is_finite()) => f64::NAN,
+                Some(pc) if !pc.is_finite() => f64::NAN,
+                Some(pc) => (h - l).max((h - pc).abs()).max((l - pc).abs()),
+                None => h - l,
+            };
+            prev_close = Some(b.close());
+            tr
+        })
+        .collect()
+}
+
+#[cfg(test)]
+pub(crate) mod test_util {
+    use crate::data::{Bar, BarData};
+
+    struct Raw {
+        open: f64,
+        high: f64,
+        low: f64,
+        close: f64,
+        volume: u64,
+    }
+
+    impl BarData for Raw {
+        fn timestamp(&self) -> i64 {
+            0
+        }
+        fn open(&self) -> f64 {
+            self.open
+        }
+        fn high(&self) -> f64 {
+            self.high
+        }
+        fn low(&self) -> f64 {
+            self.low
+        }
+        fn volume(&self) -> u64 {
+            self.volume
+        }
+        fn close(&self) -> f64 {
+            self.close
+        }
+        fn adjclose(&self) -> f64 {
+            self.close
+        }
+    }
+
+    /// One bar with every field given.
+    pub fn bar(open: f64, high: f64, low: f64, close: f64, volume: u64) -> Bar {
+        Raw {
+            open,
+            high,
+            low,
+            close,
+            volume,
+        }
+        .to_bar()
+    }
+
+    /// Bars where open = high = low = close, volume 0.
+    pub fn closes(values: &[f64]) -> Vec<Bar> {
+        values.iter().map(|&c| bar(c, c, c, c, 0)).collect()
+    }
+
+    /// Bars from `(high, low, close)` triples, open = close, volume 0.
+    pub fn hlc(values: &[(f64, f64, f64)]) -> Vec<Bar> {
+        values.iter().map(|&(h, l, c)| bar(c, h, l, c, 0)).collect()
+    }
+
+    /// Asserts `a` and `b` differ by less than `1e-6`.
+    pub fn approx(a: f64, b: f64) {
+        assert!((a - b).abs() < 1e-6, "{a} != {b}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smooth_series_seeds_with_mean() {
+        let s = ema_series(&[1.0, 2.0, 3.0, 4.0], 3);
+        assert_eq!(s.len(), 2);
+        test_util::approx(s[0], 2.0);
+        test_util::approx(s[1], 3.0); // 2 + 0.5 * (4 - 2)
+        assert!(ema_series(&[1.0], 3).is_empty());
+    }
+
+    #[test]
+    fn true_range_uses_prev_close() {
+        let bars = test_util::hlc(&[(10.0, 8.0, 9.0), (12.0, 11.0, 11.5)]);
+        assert_eq!(true_ranges(&bars), vec![2.0, 3.0]);
+    }
+
+    #[test]
+    fn true_range_propagates_nan() {
+        let bars = test_util::hlc(&[(10.0, 8.0, f64::NAN), (12.0, 11.0, 11.5)]);
+        assert!(true_ranges(&bars)[1].is_nan());
+    }
+
+    use crate::indicator::{
+        adx::Adx, atr::Atr, bollinger::Bollinger, cci::Cci, donchian::Donchian, ema::Ema,
+        keltner::Keltner, macd::Macd, mfi::Mfi, obv::Obv, psar::Psar, roc::Roc, rsi::Rsi, sma::Sma,
+        std_dev::StdDev, stochastic::Stochastic, vwap::Vwap, williams_r::WilliamsR, wma::Wma,
+    };
+
+    /// Mixed up/down bars with volume, enough for every default period.
+    fn sample() -> Vec<Bar> {
+        (0..60)
+            .map(|i| {
+                let c = 100.0 + (i as f64 * 0.7).sin() * 5.0 + i as f64 * 0.1;
+                test_util::bar(c - 0.5, c + 1.0, c - 1.0, c, 1000 + i * 10)
+            })
+            .collect()
+    }
+
+    /// `history[i]` must equal `value(&series[..=i])`, and `tail` must
+    /// equal the end of `history`.
+    fn check_history<I>(ind: I)
+    where
+        I: Indicator,
+        I::Output: PartialEq + fmt::Debug,
+    {
+        let s = sample();
+        let h = ind.history(&Series::new(&s));
+        assert_eq!(h.len(), s.len());
+        for (i, v) in h.iter().enumerate() {
+            assert_eq!(*v, ind.value(&s[..=i]), "bar {i}");
+        }
+        assert_eq!(ind.tail(&s, 5), tail_of(&h, 5));
+        assert_eq!(ind.tail(&s, s.len() + 1), None);
+    }
+
+    /// Like `check_history`, within float rounding: for rolling sums.
+    fn check_history_approx<I: Indicator<Output = f64>>(ind: I) {
+        let s = sample();
+        let h = ind.history(&Series::new(&s));
+        assert_eq!(h.len(), s.len());
+        for (i, v) in h.iter().enumerate() {
+            match (*v, ind.value(&s[..=i])) {
+                (Some(a), Some(b)) => assert!(
+                    (a - b).abs() <= 1e-9 * b.abs().max(1.0),
+                    "bar {i}: {a} != {b}"
+                ),
+                (a, b) => assert_eq!(a, b, "bar {i}"),
+            }
+        }
+    }
+
+    #[test]
+    fn history_matches_value() {
+        check_history(Source::Close);
+        check_history(3.0);
+        check_history(Ema::new(10));
+        check_history(Rsi::default());
+        check_history(Macd::default());
+        check_history(Atr::default());
+        check_history(Obv);
+        check_history_approx(Sma::new(5));
+        check_history(Ema::new(5).on(Rsi::new(7)));
+        check_history_approx(Sma::new(5).on(Obv));
+        check_history(Macd::default().map(|m| m.histogram));
+        check_history(Ema::new(12).minus(Ema::new(26)));
+        check_history(Stochastic::default().map(|s| s.k));
+        check_history(Stochastic::default());
+        check_history(Adx::new(5));
+        check_history(Psar::default());
+        check_history(Keltner::new(5, 3, 2.0));
+        check_history(Bollinger::new(5, 2.0));
+        check_history(Bollinger::new(5, 2.0).on(Rsi::new(7)));
+        check_history(Wma::new(5).on(Obv));
+        check_history(StdDev::new(5));
+        check_history(Roc::new(5).on(Ema::new(3)));
+        check_history(Cci::new(5));
+        check_history(Mfi::new(5));
+        check_history(Vwap::new(5));
+        check_history(WilliamsR::new(5));
+        check_history(Donchian::new(5));
+    }
+
+    #[test]
+    fn nested_sma_of_rsi() {
+        let s = sample();
+        let rsi = Rsi::new(7);
+        let expected = mean(&rsi.tail(&s, 5).unwrap()).unwrap();
+        test_util::approx(Sma::new(5).on(rsi).value(&s).unwrap(), expected);
+        // Warm-up adds up: RSI(7) needs 8 bars, then SMA(5) needs 5 RSI values.
+        assert_eq!(Sma::new(5).on(rsi).value(&s[..11]), None);
+        assert!(Sma::new(5).on(rsi).value(&s[..12]).is_some());
+    }
+
+    #[test]
+    fn arithmetic() {
+        let s = test_util::closes(&[4.0]);
+        assert_eq!(Source::Close.plus(1.0).value(&s), Some(5.0));
+        assert_eq!(Source::Close.minus(1.0).value(&s), Some(3.0));
+        assert_eq!(Source::Close.times(2.0).value(&s), Some(8.0));
+        assert_eq!(Source::Close.divided_by(2.0).value(&s), Some(2.0));
+        assert_eq!(Source::Close.divided_by(0.0).value(&s), None);
+        assert_eq!(Source::Close.scale(0.5).value(&s), Some(2.0));
+        let mid = Source::High.combine(Source::Low, |h, l| (h + l) / 2.0);
+        assert_eq!(mid.value(&test_util::hlc(&[(10.0, 6.0, 8.0)])), Some(8.0));
+    }
+
+    #[test]
+    fn map_closure_can_capture_and_debug_print() {
+        let k = 3.0;
+        let ind = Source::Close.map(move |c| c * k);
+        assert_eq!(ind.value(&test_util::closes(&[2.0])), Some(6.0));
+        let printed = format!("{:?}", ind.above(Sma::new(2)));
+        assert!(printed.contains("Map"), "{printed}");
+    }
+
+    #[test]
+    fn std_dev_population() {
+        test_util::approx(
+            std_dev(&[2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]).unwrap(),
+            2.0,
+        );
+    }
+}

@@ -1,0 +1,2746 @@
+//! The simulation loop.
+//!
+//! Each ticker keeps its own bars and a cursor into them. A shared clock
+//! walks every slot that any ticker has a bar on. Warm-up slots (before
+//! the start date) only move the cursors. On each later slot, only the
+//! tickers with a bar there take part:
+//!
+//! 1. **Advance**: their cursors move to the new bar.
+//! 2. **Carry**: on a margin account, interest on negative cash and the
+//!    borrow fee on shorts are charged for the time since the last slot.
+//! 3. **Fill**: open orders on them try to fill on that bar
+//!    (sells first, then buys, each in submission order).
+//! 4. **Value**: their positions are marked at the bar's close, every
+//!    position at the latest exchange rate, and the account is recorded.
+//!    On a margin account below maintenance, every position gets a closing
+//!    market order and no rule runs on this slot (a margin call).
+//! 5. **Decide**: the rule runs once per traded ticker, with that ticker's
+//!    own state, against the same portfolio and book.
+//! 6. **Apply**: the submissions, cancels and modifications the rules kept
+//!    are applied in ticker order. New orders fill from the next bar of
+//!    their ticker on.
+//!
+//! Before the first slot, [`Payable::prepare`] runs once per ticker with all of
+//! its bars, so indicators are computed once per run, not once per bar.
+
+use std::ops::ControlFlow;
+
+use time::OffsetDateTime;
+#[cfg(feature = "yahoo")]
+use yahoo_finance_api::{YahooConnector, YahooError};
+
+pub use crate::backtest::ctx::{Ctx, View};
+
+use crate::backtest::config::{Config, DataPolicy, TickerId, Warmup};
+use crate::backtest::ctx::Action;
+use crate::backtest::errors::SetupError;
+use crate::backtest::fill::{Attempt, Legs, Pending};
+use crate::backtest::order::{Fill, Order, OrderId, Side, TimeInForce, Unfilled, UnfilledReason};
+#[cfg(feature = "yahoo")]
+use crate::data::yahoo::get_data;
+use crate::data::{self, Bar, BarData, CorporateAction, CorporateActionKind, Interval, Window};
+use crate::indicator::{Market, Memo};
+use crate::portfolio::{DUST, Portfolio};
+use crate::result::{BacktestResult, DataWarning, Direction, EquityPoint, Event, Trade};
+use crate::rule::Payable;
+
+/// Seconds in a year of 365.25 days, for interest.
+const YEAR: f64 = 31_557_600.0;
+
+/// Seconds in a day.
+const DAY: i64 = 86_400;
+
+/// One ticker's bars and corporate actions after validation, and the
+/// bars dropped.
+type Checked = (Vec<Bar>, Vec<CorporateAction>, Vec<DataWarning>);
+
+/// Validated data of every ticker, shared by every run of a sweep.
+struct Prepared {
+    data: Vec<Vec<Bar>>,
+    actions: Vec<Vec<CorporateAction>>,
+    warnings: Vec<DataWarning>,
+    /// Every slot any ticker has a bar on.
+    timeline: Vec<i64>,
+    /// Closes of each ticker, side by side: valuing positions reads 8 bytes
+    /// per bar instead of a whole bar.
+    closes: Vec<Vec<f64>>,
+}
+
+/// Runs a rule over market data.
+pub struct Engine<R: Payable> {
+    inputs: Inputs,
+    rule: R,
+}
+
+/// Everything an engine holds except the rule, so parallel code can share
+/// it without requiring the rule to be `Sync`.
+struct Inputs {
+    config: Config,
+    /// Raw bars per ticker, indexed like `config.ticker`.
+    data: Vec<Option<Vec<Bar>>>,
+    /// Corporate actions per ticker, indexed like `config.ticker`.
+    actions: Vec<Vec<CorporateAction>>,
+}
+
+impl<R: Payable> Engine<R> {
+    /// Engine with no data yet.
+    pub fn new(config: Config, rule: R) -> Self {
+        let n = config.ticker.len();
+        Self {
+            inputs: Inputs {
+                config,
+                data: vec![None; n],
+                actions: vec![Vec::new(); n],
+            },
+            rule,
+        }
+    }
+
+    /// Sets the bars of one ticker, replacing any previous data for it.
+    /// Bars are checked when the backtest starts.
+    ///
+    /// # Errors
+    ///
+    /// [`SetupError::UnknownTicker`] if the config does not list `ticker`.
+    pub fn add_data<D: BarData>(
+        &mut self,
+        ticker: &str,
+        bars: impl IntoIterator<Item = D>,
+    ) -> Result<(), SetupError> {
+        let k = self.index(ticker)?;
+        self.inputs.data[k] = Some(bars.into_iter().map(|b| b.to_bar()).collect());
+        Ok(())
+    }
+
+    /// Sets the corporate actions (dividends, splits, delistings) of one
+    /// ticker, replacing any previous ones. See [`CorporateActionKind`].
+    ///
+    /// # Errors
+    ///
+    /// [`SetupError::UnknownTicker`] if the config does not list `ticker`.
+    pub fn add_corporate_actions(
+        &mut self,
+        ticker: &str,
+        actions: Vec<CorporateAction>,
+    ) -> Result<(), SetupError> {
+        let k = self.index(ticker)?;
+        self.inputs.actions[k] = actions;
+        Ok(())
+    }
+
+    /// Downloads the bars and dividends of every ticker of the config
+    /// (references included) from Yahoo Finance, warm-up included.
+    #[cfg(feature = "yahoo")]
+    pub async fn fetch_data(&mut self) -> Result<(), YahooError> {
+        let provider = YahooConnector::new()?;
+        let start = OffsetDateTime::from_unix_timestamp(self.inputs.config.load_start())
+            .unwrap_or(self.inputs.config.date_range.start);
+        for k in 0..self.inputs.config.ticker.len() {
+            let (bars, dividends) = get_data(
+                &provider,
+                self.inputs.config.ticker[k],
+                start,
+                self.inputs.config.date_range.end,
+                self.inputs.config.interval,
+            )
+            .await?;
+            self.inputs.data[k] = Some(bars);
+            self.inputs.actions[k] = dividends;
+        }
+        Ok(())
+    }
+
+    /// Runs the backtest. The engine can run again: each run starts fresh.
+    ///
+    /// # Errors
+    ///
+    /// A [`SetupError`] if the config, the data or the rule's tickers are
+    /// unusable.
+    pub fn run(&self) -> Result<BacktestResult, SetupError> {
+        check_rule(&self.inputs.config, &self.rule)?;
+        let prepared = self.inputs.prepare_data(false)?;
+        let memos = memos(prepared.data.len());
+        let market = Market::new(&self.inputs.config.ticker, &prepared.data).with_memos(&memos);
+        let states = (0..prepared.data.len())
+            .map(|k| prepared_state(&self.rule, market, k))
+            .collect();
+        Ok(simulate(&self.inputs.config, &self.rule, &prepared, states))
+    }
+
+    /// Same as [`run`](Self::run), with data validation and
+    /// [`Payable::prepare`] spread over all cores, one ticker per task. Those
+    /// steps are most of a run's time. The slot loop stays sequential, so
+    /// the result is identical to [`run`](Self::run).
+    ///
+    /// Needs a rule that can be shared between threads (`R: Sync`) and a
+    /// state that can move between them (`R::State: Send`). Rules built
+    /// from this crate's indicators qualify; rules holding `Rc` or
+    /// `RefCell` do not.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`run`](Self::run). With several bad tickers, the error is
+    /// the one of the first in config order, as with `run`.
+    #[cfg(feature = "parallel")]
+    pub fn run_parallel(&self) -> Result<BacktestResult, SetupError>
+    where
+        R: Sync,
+        R::State: Send,
+    {
+        use rayon::prelude::*;
+
+        check_rule(&self.inputs.config, &self.rule)?;
+        let prepared = self.inputs.prepare_data(true)?;
+        let memos = memos(prepared.data.len());
+        let market = Market::new(&self.inputs.config.ticker, &prepared.data).with_memos(&memos);
+        let states = (0..prepared.data.len())
+            .into_par_iter()
+            .map(|k| prepared_state(&self.rule, market, k))
+            .collect();
+        Ok(simulate(&self.inputs.config, &self.rule, &prepared, states))
+    }
+
+    /// Runs one backtest per parameter, in parallel, on this engine's
+    /// config and data. `build` makes the rule for a parameter; the
+    /// engine's own rule is not used. Data is validated once, and every
+    /// indicator the variants have in common is computed once.
+    ///
+    /// Results are in the order of `params`, each identical to what
+    /// [`run`](Self::run) gives for that rule.
+    ///
+    /// ```ignore
+    /// let periods = [20, 50, 100, 200];
+    /// let results = engine.sweep(&periods, |&p| Source::Close.above(Sma::new(p)).and(Buy));
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Each result is an error if the config or data is unusable (then all
+    /// are) or if that rule reads an unknown ticker.
+    #[cfg(feature = "parallel")]
+    pub fn sweep<P, Q, F>(&self, params: &[P], build: F) -> Vec<Result<BacktestResult, SetupError>>
+    where
+        P: Sync,
+        Q: Payable + Sync,
+        Q::State: Send,
+        F: Fn(&P) -> Q + Sync,
+    {
+        self.sweep_with(params, |p, config| (config, build(p)))
+    }
+
+    /// Like [`sweep`](Self::sweep), but each variant can also change the
+    /// config: `build` gets a copy of this engine's config and returns the
+    /// one to use, with the rule.
+    ///
+    /// Only settings that do not change which data is loaded may differ:
+    /// cash, fees, slippage, margin, volume limit, FX fee, fractional
+    /// shares and fit to cash. Changing the tickers, references,
+    /// currencies, session offsets, date range, interval, warm-up or data
+    /// policy makes that variant [`SetupError::SweepChangesData`].
+    ///
+    /// ```ignore
+    /// let fees = [0.0, 1.0, 5.0];
+    /// let results = engine.sweep_with(&fees, |&fee, config| {
+    ///     (config.with_fee(Fee(FeeKind::Constant(fee))), strategy())
+    /// });
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`sweep`](Self::sweep), plus `SweepChangesData`.
+    #[cfg(feature = "parallel")]
+    pub fn sweep_with<P, Q, F>(
+        &self,
+        params: &[P],
+        build: F,
+    ) -> Vec<Result<BacktestResult, SetupError>>
+    where
+        P: Sync,
+        Q: Payable + Sync,
+        Q::State: Send,
+        F: Fn(&P, Config) -> (Config, Q) + Sync,
+    {
+        use rayon::prelude::*;
+
+        let prepared = match self.inputs.prepare_data(true) {
+            Ok(prepared) => prepared,
+            Err(e) => return params.iter().map(|_| Err(e.clone())).collect(),
+        };
+        let inputs = &self.inputs;
+        let memos = memos(prepared.data.len());
+        let market = Market::new(&inputs.config.ticker, &prepared.data).with_memos(&memos);
+        params
+            .par_iter()
+            .map(|param| {
+                let (config, rule) = build(param, inputs.config.clone());
+                if !inputs.config.same_data(&config) {
+                    return Err(SetupError::SweepChangesData);
+                }
+                check_rule(&config, &rule)?;
+                // Parallel inside each variant too: with fewer variants than
+                // cores, a sequential prepare would bound the whole sweep.
+                let states = (0..prepared.data.len())
+                    .into_par_iter()
+                    .map(|k| prepared_state(&rule, market, k))
+                    .collect();
+                Ok(simulate(&config, &rule, &prepared, states))
+            })
+            .collect()
+    }
+
+    fn index(&self, ticker: &str) -> Result<usize, SetupError> {
+        self.inputs
+            .config
+            .ticker
+            .iter()
+            .position(|&t| t == ticker)
+            .ok_or_else(|| SetupError::UnknownTicker(ticker.to_owned()))
+    }
+}
+
+impl Inputs {}
+
+/// Checks a config, and that `rule` only reads tickers it lists.
+fn check_rule<Q: Payable>(c: &Config, rule: &Q) -> Result<(), SetupError> {
+    if c.ticker.is_empty() {
+        return Err(SetupError::NoData);
+    }
+    for (i, name) in c.ticker.iter().enumerate() {
+        if c.ticker[..i].contains(name) {
+            return Err(SetupError::DuplicateTicker(name));
+        }
+    }
+    let mut read = Vec::new();
+    rule.tickers(&mut read);
+    if let Some(name) = read.into_iter().find(|t| !c.ticker.contains(t)) {
+        return Err(SetupError::UnknownTicker(name.to_owned()));
+    }
+    for &currency in &c.currency {
+        if currency != c.base_currency && !c.fx.iter().any(|(fx, _)| *fx == currency) {
+            return Err(SetupError::MissingFx(currency));
+        }
+    }
+    Ok(())
+}
+
+impl Inputs {
+    /// Validates every ticker, in parallel if asked. The error is the
+    /// first in config order either way.
+    fn prepare_data(&self, parallel: bool) -> Result<Prepared, SetupError> {
+        let n = self.data.len();
+        #[cfg(feature = "parallel")]
+        let checked: Vec<_> = if parallel {
+            use rayon::prelude::*;
+            (0..n).into_par_iter().map(|k| self.validate(k)).collect()
+        } else {
+            (0..n).map(|k| self.validate(k)).collect()
+        };
+        #[cfg(not(feature = "parallel"))]
+        let checked: Vec<_> = {
+            let _ = parallel;
+            (0..n).map(|k| self.validate(k)).collect()
+        };
+        let mut prepared = Prepared {
+            data: Vec::with_capacity(n),
+            actions: Vec::with_capacity(n),
+            warnings: Vec::new(),
+            timeline: Vec::new(),
+            closes: Vec::with_capacity(n),
+        };
+        for result in checked {
+            let (bars, actions, warnings) = result?;
+            prepared
+                .closes
+                .push(bars.iter().map(BarData::close).collect());
+            prepared.data.push(bars);
+            prepared.actions.push(actions);
+            prepared.warnings.extend(warnings);
+        }
+        prepared.timeline = timeline(&prepared.data);
+        Ok(prepared)
+    }
+
+    /// Bars a run keeps.
+    fn window(&self) -> Window {
+        let c = &self.config;
+        let start = c.date_range.start.unix_timestamp();
+        let (load_start, warmup_bars) = match c.warmup {
+            Warmup::None => (start, None),
+            Warmup::Duration(d) => (start.saturating_sub(d.whole_seconds()), None),
+            Warmup::Bars(n) => (i64::MIN, Some(n)),
+        };
+        Window {
+            load_start,
+            start,
+            end: c.date_range.end.unix_timestamp(),
+            warmup_bars,
+            now: c
+                .now
+                .unwrap_or_else(|| OffsetDateTime::now_utc().unix_timestamp()),
+        }
+    }
+
+    /// Validates the bars and corporate actions of ticker `k`.
+    fn validate(&self, k: usize) -> Result<Checked, SetupError> {
+        let c = &self.config;
+        let ticker = c.ticker[k];
+        let raw = self.data[k]
+            .as_deref()
+            .ok_or(SetupError::MissingData(ticker))?;
+        let window = self.window();
+        let lenient = c.data_policy == DataPolicy::Lenient;
+        let (bars, dropped) = data::prepare(raw, c.interval, c.session_offset[k], window, lenient)
+            .map_err(|(timestamp, issue)| SetupError::InvalidData {
+                ticker,
+                timestamp,
+                issue,
+            })?;
+        if !bars.iter().any(|b| b.timestamp() >= window.start) {
+            return Err(SetupError::MissingData(ticker));
+        }
+        let mut actions = Vec::new();
+        for action in &self.actions[k] {
+            if !action.is_valid() {
+                return Err(SetupError::InvalidCorporateAction {
+                    ticker,
+                    timestamp: action.timestamp,
+                });
+            }
+            let slot = c.interval.slot(action.timestamp);
+            if slot >= window.start && slot < window.end {
+                actions.push(CorporateAction {
+                    timestamp: slot,
+                    ..*action
+                });
+            }
+        }
+        actions.sort_by_key(|a| a.timestamp);
+        let warnings = dropped
+            .into_iter()
+            .map(|(timestamp, issue)| DataWarning {
+                ticker,
+                timestamp,
+                issue,
+            })
+            .collect();
+        Ok((bars, actions, warnings))
+    }
+}
+
+/// The slot loop, under config `c`. `states` is indexed like the tickers.
+fn simulate<Q: Payable>(
+    c: &Config,
+    rule: &Q,
+    prepared: &Prepared,
+    mut states: Vec<Q::State>,
+) -> BacktestResult {
+    let data = &prepared.data;
+    let n = c.ticker.len();
+    let start = c.date_range.start.unix_timestamp();
+
+    let timeline = &prepared.timeline;
+
+    let fx_source = c
+        .currency
+        .iter()
+        .map(|&cur| {
+            let (_, fx_ticker) =
+                c.fx.iter()
+                    .find(|(fx, _)| *fx == cur && cur != c.base_currency)?;
+            c.ticker.iter().position(|t| t == fx_ticker)
+        })
+        .collect();
+    let mut run = Run {
+        config: c,
+        data,
+        closes: &prepared.closes,
+        actions: &prepared.actions,
+        action_cursors: vec![0; n],
+        delisted: vec![false; n],
+        fx_source,
+        cursors: vec![0; n],
+        active: vec![false; n],
+        aligned: data.iter().all(|bars| bars.len() == timeline.len()),
+        portfolio: Portfolio::new(c.initial_cash, n),
+        book: Vec::new(),
+        next_id: 0,
+        open_trade: vec![None; n],
+        trade_qty: Vec::new(),
+        result: BacktestResult {
+            data_warnings: prepared.warnings.clone(),
+            ..BacktestResult::default()
+        },
+        scratch: Scratch::default(),
+        no_actions: prepared.actions.iter().all(Vec::is_empty),
+    };
+
+    let mut last_slot: Option<i64> = None;
+    for &t in timeline {
+        run.advance(t);
+        if t < start {
+            continue; // warm-up
+        }
+        if let Some(prev) = last_slot {
+            run.carry(t - prev);
+        }
+        last_slot = Some(t);
+        run.corporate_actions(t);
+        run.fill(t);
+        let intrabar = run.check_margin_intrabar(t);
+        run.mark(t);
+        let margin_call = intrabar || run.check_margin(t);
+        let (equity, gross_exposure) = run.portfolio.totals();
+        run.result.equity_curve.push(EquityPoint {
+            timestamp: t,
+            equity,
+            cash: run.portfolio.cash(),
+            gross_exposure,
+        });
+        if margin_call {
+            continue;
+        }
+
+        let fx: Vec<Option<f64>> = (0..n).map(|k| run.fx(k, false)).collect();
+        let mut kept: Vec<Action> = Vec::new();
+        for (k, state) in states.iter_mut().enumerate() {
+            if !run.active[k] || c.reference[k] {
+                continue;
+            }
+            // Nothing can happen on this bar (typically: the entry
+            // conditions fail): skip the call.
+            if rule.idle(state, run.cursors[k] - 1) {
+                continue;
+            }
+            let mut actions = Vec::new();
+            let view = View::new(
+                t,
+                TickerId(k),
+                c,
+                &fx,
+                data,
+                &run.cursors,
+                &run.portfolio,
+                &run.book,
+            );
+            let mut ctx = Ctx::new(view, &mut actions, &mut run.next_id);
+            // A failed or vetoed strategy withdraws this ticker's actions.
+            if let ControlFlow::Continue(()) = rule.execute(&mut ctx, state) {
+                kept.extend(actions);
+            }
+        }
+        run.apply(t, kept);
+    }
+    run.finish()
+}
+
+/// A fresh state for ticker `k`, with [`Payable::prepare`] applied. The
+/// market's memos make indicators shared between rules, tickers (through
+/// `of`) and sweep runs compute once.
+fn prepared_state<Q: Payable>(rule: &Q, market: Market<'_>, k: usize) -> Q::State {
+    let mut state = Q::State::default();
+    if let Some(series) = market.series(TickerId(k)) {
+        rule.prepare(&series, &mut state);
+    }
+    state
+}
+
+/// Every slot any ticker has a bar on, sorted. Each ticker's bars are
+/// sorted already, so they are merged in one at a time; tickers with the
+/// same slots as the timeline so far (the usual case) cost one comparison
+/// pass.
+fn timeline(data: &[Vec<Bar>]) -> Vec<i64> {
+    let mut timeline: Vec<i64> = Vec::new();
+    for bars in data {
+        let same = bars.len() == timeline.len()
+            && bars.iter().zip(&timeline).all(|(b, &t)| b.timestamp() == t);
+        if same {
+            continue;
+        }
+        let mut merged = Vec::with_capacity(timeline.len().max(bars.len()));
+        let (mut i, mut j) = (0, 0);
+        while i < timeline.len() || j < bars.len() {
+            let a = timeline.get(i).copied().unwrap_or(i64::MAX);
+            let b = bars.get(j).map_or(i64::MAX, BarData::timestamp);
+            merged.push(a.min(b));
+            i += usize::from(a <= b);
+            j += usize::from(b <= a);
+        }
+        timeline = merged;
+    }
+    timeline
+}
+
+/// One empty [`Memo`] per ticker.
+fn memos(n: usize) -> Vec<Memo> {
+    (0..n).map(|_| Memo::default()).collect()
+}
+
+/// Mutable state of one run.
+struct Run<'a> {
+    config: &'a Config,
+    data: &'a [Vec<Bar>],
+    closes: &'a [Vec<f64>],
+    actions: &'a [Vec<CorporateAction>],
+    /// Next corporate action of each ticker.
+    action_cursors: Vec<usize>,
+    /// Tickers whose later bars are ignored.
+    delisted: Vec<bool>,
+    /// Index of the ticker quoting each ticker's currency, `None` for base.
+    fx_source: Vec<Option<usize>>,
+    cursors: Vec<usize>,
+    active: Vec<bool>,
+    /// Every ticker has a bar on every slot of the timeline.
+    aligned: bool,
+    portfolio: Portfolio,
+    book: Vec<Pending>,
+    next_id: OrderId,
+    /// Index in `result.trades` of each ticker's open round trip.
+    open_trade: Vec<Option<usize>>,
+    /// Entered and exited quantity of each trade, for average prices.
+    trade_qty: Vec<(f64, f64)>,
+    result: BacktestResult,
+    scratch: Scratch,
+    /// No ticker has corporate actions.
+    no_actions: bool,
+}
+
+/// Buffers of [`Run::fill`], reused from slot to slot.
+#[derive(Default)]
+struct Scratch {
+    hits: Vec<(usize, f64, bool)>,
+    expired: Vec<usize>,
+    done: Vec<bool>,
+}
+
+/// Bracket exits to place: (entry, quantity, reference price).
+type Spawn = (Pending, f64, f64);
+
+impl Run<'_> {
+    /// Moves the cursors of the tickers with a bar at `t`.
+    fn advance(&mut self, t: i64) {
+        if self.aligned {
+            // Every ticker has a bar on every slot: no need to look.
+            for k in 0..self.data.len() {
+                self.active[k] = !self.delisted[k];
+                self.cursors[k] += usize::from(self.active[k]);
+            }
+            return;
+        }
+        for (k, bars) in self.data.iter().enumerate() {
+            self.active[k] = !self.delisted[k]
+                && bars
+                    .get(self.cursors[k])
+                    .is_some_and(|b| b.timestamp() == t);
+            if self.active[k] {
+                self.cursors[k] += 1;
+            }
+        }
+    }
+
+    /// Bar of ticker `k` at the current slot.
+    fn current(&self, k: usize) -> Option<&Bar> {
+        if *self.active.get(k)? {
+            self.data[k].get(self.cursors[k].checked_sub(1)?)
+        } else {
+            None
+        }
+    }
+
+    /// Last bar of ticker `k` up to the current slot.
+    fn last(&self, k: usize) -> Option<&Bar> {
+        self.data.get(k)?.get(self.cursors.get(k)?.checked_sub(1)?)
+    }
+
+    /// Exchange rate of ticker `k`'s currency: the FX bar's open on this
+    /// slot (for fills), or its close (for valuation).
+    fn fx(&self, k: usize, at_open: bool) -> Option<f64> {
+        match *self.fx_source.get(k)? {
+            None => Some(1.0),
+            Some(f) => match (at_open, self.current(f)) {
+                (true, Some(bar)) => Some(bar.open()),
+                _ => self.last(f).map(|b| b.close()),
+            },
+        }
+    }
+
+    /// Applies the corporate actions effective by slot `t`.
+    fn corporate_actions(&mut self, t: i64) {
+        if self.no_actions {
+            return;
+        }
+        for k in 0..self.actions.len() {
+            while let Some(action) = self.actions[k].get(self.action_cursors[k]).copied() {
+                if action.timestamp > t {
+                    break;
+                }
+                self.action_cursors[k] += 1;
+                if self.delisted[k] {
+                    continue;
+                }
+                self.corporate_action(k, action.kind, t);
+            }
+        }
+    }
+
+    fn corporate_action(&mut self, k: usize, kind: CorporateActionKind, t: i64) {
+        let ticker = TickerId(k);
+        let q = self.portfolio.position(ticker).quantity();
+        match kind {
+            CorporateActionKind::Dividend { amount: per_share } => {
+                if q == 0.0 {
+                    return;
+                }
+                let fx = self
+                    .fx(k, true)
+                    .unwrap_or(self.portfolio.position(ticker).fx());
+                let amount = q * per_share * fx;
+                self.portfolio.charge(-amount);
+                if let Some(i) = self.open_trade[k] {
+                    self.result.trades[i].pnl += amount;
+                }
+                self.result.events.push(Event::Dividend {
+                    timestamp: t,
+                    ticker,
+                    per_share,
+                    amount,
+                });
+            }
+            CorporateActionKind::Split { ratio } => {
+                self.portfolio.split(ticker, ratio);
+                for p in self.book.iter_mut().filter(|p| p.order.ticker == ticker) {
+                    p.split(ratio);
+                }
+                if let Some(i) = self.open_trade[k] {
+                    let trade = &mut self.result.trades[i];
+                    trade.quantity *= ratio;
+                    trade.entry_price /= ratio;
+                    trade.exit_price = trade.exit_price.map(|p| p / ratio);
+                    let (entered, exited) = &mut self.trade_qty[i];
+                    *entered *= ratio;
+                    *exited *= ratio;
+                }
+                self.result.events.push(Event::Split {
+                    timestamp: t,
+                    ticker,
+                    ratio,
+                });
+            }
+            CorporateActionKind::Delisting { price } => {
+                let price = price.or_else(|| self.last(k).map(|b| b.close()));
+                let mut spawned = Vec::new();
+                let (gone, kept) = std::mem::take(&mut self.book)
+                    .into_iter()
+                    .partition::<Vec<_>, _>(|p| p.order.ticker == ticker);
+                self.book = kept;
+                for p in gone {
+                    self.leave(&p, t, Some(UnfilledReason::Delisted), &mut spawned);
+                }
+                if q != 0.0
+                    && let Some(price) = price
+                {
+                    self.force_close(k, price, false, t);
+                }
+                self.delisted[k] = true;
+                self.active[k] = false;
+                self.result.events.push(Event::Delisted {
+                    timestamp: t,
+                    ticker,
+                    price,
+                });
+            }
+        }
+    }
+
+    /// Closes ticker `k`'s position at `raw` now, outside the book
+    /// (margin call during the bar, delisting).
+    fn force_close(&mut self, k: usize, raw: f64, slip: bool, t: i64) {
+        let ticker = TickerId(k);
+        let held = self.portfolio.position(ticker).quantity();
+        if held == 0.0 {
+            return;
+        }
+        let side = if held > 0.0 { Side::Sell } else { Side::Buy };
+        let slippage = if slip { self.config.slippage } else { 0.0 };
+        let price = match side {
+            Side::Buy => raw * (1.0 + slippage),
+            Side::Sell => raw * (1.0 - slippage),
+        };
+        let fx = self
+            .fx(k, true)
+            .unwrap_or(self.portfolio.position(ticker).fx());
+        let quantity = held.abs();
+        let fee = self.fee(k, price * quantity * fx);
+        let id = self.next_id;
+        self.next_id += 1;
+        self.track(k, held, -held, price, fx, fee, t);
+        self.portfolio
+            .apply_fill(ticker, side, quantity, price, fx, fee);
+        self.result.fills.push(Fill {
+            order_id: id,
+            ticker,
+            side,
+            quantity,
+            price,
+            fx,
+            fee,
+            timestamp: t,
+        });
+    }
+
+    /// Margin check during the bar, assuming every position on a ticker
+    /// with a bar now touched its worst price (low for longs, high for
+    /// shorts). On a call, those positions close at once at that price,
+    /// the others get a closing market order, every open order is
+    /// cancelled, and it returns `true`. Assuming all worst prices at once
+    /// is conservative.
+    fn check_margin_intrabar(&mut self, t: i64) -> bool {
+        let Some(m) = self.config.margin else {
+            return false;
+        };
+        let mut equity = self.portfolio.equity();
+        let mut gross = 0.0;
+        let mut worst: Vec<Option<f64>> = vec![None; self.data.len()];
+        for (k, slot) in worst.iter_mut().enumerate() {
+            let pos = *self.portfolio.position(TickerId(k));
+            let q = pos.quantity();
+            if q == 0.0 {
+                continue;
+            }
+            let mark = pos.last_price().or(pos.avg_price()).unwrap_or(0.0);
+            let price = match self.current(k) {
+                Some(bar) => {
+                    let p = if q > 0.0 { bar.low() } else { bar.high() };
+                    *slot = Some(p);
+                    p
+                }
+                None => mark,
+            };
+            equity += q * (price - mark) * pos.fx();
+            gross += (q * price * pos.fx()).abs();
+        }
+        let requirement = m.maintenance * gross;
+        if gross <= DUST || equity >= requirement {
+            return false;
+        }
+        for p in std::mem::take(&mut self.book) {
+            self.result
+                .unfilled
+                .push(unfilled(&p, t, UnfilledReason::MarginCall));
+        }
+        for (k, price) in worst.into_iter().enumerate() {
+            let q = self.portfolio.position(TickerId(k)).quantity();
+            match price {
+                Some(price) => self.force_close(k, price, true, t),
+                None if q != 0.0 => {
+                    let side = if q > 0.0 { Side::Sell } else { Side::Buy };
+                    let id = self.next_id;
+                    self.next_id += 1;
+                    self.book(t, id, Order::market(TickerId(k), side, q.abs()), None, None);
+                }
+                None => {}
+            }
+        }
+        self.result.events.push(Event::MarginCall {
+            timestamp: t,
+            intrabar: true,
+            equity,
+            requirement,
+        });
+        true
+    }
+
+    /// Interest on negative cash and borrow fees on shorts for `dt` seconds.
+    fn carry(&mut self, dt: i64) {
+        let Some(m) = self.config.margin else {
+            return;
+        };
+        let years = dt as f64 / YEAR;
+        let cash = self.portfolio.cash();
+        if cash < 0.0 {
+            self.portfolio.charge(-cash * m.interest_rate * years);
+        }
+        for k in 0..self.data.len() {
+            let pos = *self.portfolio.position(TickerId(k));
+            if pos.is_short() {
+                let fee = pos.exposure() * m.borrow_rate * years;
+                self.portfolio.charge(fee);
+                if let Some(i) = self.open_trade[k] {
+                    self.result.trades[i].pnl -= fee;
+                }
+            }
+        }
+    }
+
+    /// Marks positions at the slot's closes and latest exchange rates.
+    /// Only held positions are marked: a flat ticker has nothing to value,
+    /// and a new position starts from its fill price.
+    fn mark(&mut self, t: i64) {
+        for k in 0..self.data.len() {
+            if !self.portfolio.holds(TickerId(k)) {
+                continue;
+            }
+            if self.active[k]
+                && let Some(&close) = self.closes[k].get(self.cursors[k] - 1)
+            {
+                self.portfolio.mark(TickerId(k), close, t);
+            }
+            // Base-currency positions keep a rate of 1 from their fills.
+            if self.fx_source[k].is_some()
+                && let Some(fx) = self.fx(k, false)
+            {
+                self.portfolio.mark_fx(TickerId(k), fx);
+            }
+        }
+    }
+
+    /// Margin call check. On a call: cancels every open order, sends a
+    /// closing market order for every position, and returns `true`.
+    fn check_margin(&mut self, t: i64) -> bool {
+        let Some(m) = self.config.margin else {
+            return false;
+        };
+        let gross = self.portfolio.gross_exposure();
+        let equity = self.portfolio.equity();
+        let requirement = m.maintenance * gross;
+        if gross <= DUST || equity >= requirement {
+            return false;
+        }
+        for p in std::mem::take(&mut self.book) {
+            self.result
+                .unfilled
+                .push(unfilled(&p, t, UnfilledReason::MarginCall));
+        }
+        for k in 0..self.data.len() {
+            let q = self.portfolio.position(TickerId(k)).quantity();
+            if q == 0.0 {
+                continue;
+            }
+            let side = if q > 0.0 { Side::Sell } else { Side::Buy };
+            let id = self.next_id;
+            self.next_id += 1;
+            self.book(t, id, Order::market(TickerId(k), side, q.abs()), None, None);
+        }
+        self.result.events.push(Event::MarginCall {
+            timestamp: t,
+            intrabar: false,
+            equity,
+            requirement,
+        });
+        true
+    }
+
+    /// Adds an order to the book, or records it as invalid.
+    fn book(
+        &mut self,
+        t: i64,
+        id: OrderId,
+        order: Order,
+        legs: Option<Legs>,
+        oco: Option<OrderId>,
+    ) {
+        let k = order.ticker.0;
+        let legs_valid = legs.is_none_or(|l| {
+            [l.take_profit, l.stop_loss]
+                .into_iter()
+                .flatten()
+                .all(|kind| Order { kind, ..order }.is_valid())
+        });
+        let tradable = !self.config.reference.get(k).copied().unwrap_or(true);
+        // No reference price: unknown ticker, or a ticker with no bar yet.
+        let reference = self.last(k).map(|b| b.close());
+        match reference {
+            Some(reference) if tradable && order.is_valid() && legs_valid => {
+                self.book
+                    .push(Pending::new(id, order, reference, legs, oco));
+            }
+            _ => self.result.unfilled.push(Unfilled {
+                order_id: id,
+                order,
+                filled: 0.0,
+                timestamp: t,
+                reason: UnfilledReason::Invalid,
+            }),
+        }
+    }
+
+    /// Applies the rules' actions, in order.
+    fn apply(&mut self, t: i64, actions: Vec<Action>) {
+        let mut spawned: Vec<Spawn> = Vec::new();
+        for action in actions {
+            match action {
+                Action::Submit { id, order, legs } => self.book(t, id, order, legs, None),
+                Action::Cancel(id) => {
+                    if let Some(i) = self.book.iter().position(|p| p.id == id) {
+                        let p = self.book.remove(i);
+                        self.leave(&p, t, Some(UnfilledReason::Cancelled), &mut spawned);
+                    }
+                }
+                Action::CancelAll(ticker) => {
+                    let (gone, kept) = std::mem::take(&mut self.book)
+                        .into_iter()
+                        .partition(|p| p.order.ticker == ticker);
+                    self.book = kept;
+                    for p in gone {
+                        self.leave(&p, t, Some(UnfilledReason::Cancelled), &mut spawned);
+                    }
+                }
+                Action::Modify(id, change) => {
+                    let Some(i) = self.book.iter().position(|p| p.id == id) else {
+                        continue;
+                    };
+                    let reference = self
+                        .last(self.book[i].order.ticker.0)
+                        .map_or(0.0, |b| b.close());
+                    if !self.book[i].modify(change, reference) {
+                        self.result.events.push(Event::ModifyRejected {
+                            timestamp: t,
+                            order_id: id,
+                        });
+                    }
+                }
+            }
+        }
+        self.spawn(t, spawned);
+    }
+
+    /// Records an order leaving the book. A bracket entry that filled
+    /// something gets its exits for the filled quantity.
+    fn leave(
+        &mut self,
+        p: &Pending,
+        t: i64,
+        reason: Option<UnfilledReason>,
+        spawned: &mut Vec<Spawn>,
+    ) {
+        if let Some(reason) = reason {
+            self.result.unfilled.push(unfilled(p, t, reason));
+        }
+        if p.legs.is_some() && p.filled > DUST {
+            let reference = self.last(p.order.ticker.0).map_or(0.0, |b| b.close());
+            spawned.push((p.clone(), p.filled, reference));
+        }
+    }
+
+    /// Books bracket exits.
+    fn spawn(&mut self, t: i64, spawned: Vec<Spawn>) {
+        for (entry, quantity, reference) in spawned {
+            let Some(legs) = entry.legs else { continue };
+            let side = match entry.order.side {
+                Side::Buy => Side::Sell,
+                Side::Sell => Side::Buy,
+            };
+            // Stop loss first: it wins if both exits hit one bar.
+            for kind in [legs.stop_loss, legs.take_profit].into_iter().flatten() {
+                let id = self.next_id;
+                self.next_id += 1;
+                let exit = Order::new(entry.order.ticker, side, kind, quantity);
+                self.book(t, id, exit, None, Some(entry.id));
+                // Trailing exits start from the entry's fill price.
+                if let Some(p) = self.book.last_mut()
+                    && p.id == id
+                {
+                    *p = Pending::new(id, exit, reference, None, Some(entry.id));
+                }
+            }
+        }
+    }
+
+    /// Tries every open order of the tickers that have a bar at `t`.
+    fn fill(&mut self, t: i64) {
+        if self.book.is_empty() {
+            return;
+        }
+        let data = self.data;
+        let (cursors, active) = (&self.cursors, &self.active);
+        let current = |k: usize| -> Option<&Bar> {
+            if *active.get(k)? {
+                data[k].get(cursors[k].checked_sub(1)?)
+            } else {
+                None
+            }
+        };
+        let config = self.config;
+        // Local trading date of a bar, for `Day` orders.
+        let day_of = |k: usize, t: i64| match config.interval {
+            Interval::D1 | Interval::W1 => t.div_euclid(DAY),
+            _ => (t + config.session_offset[k]).div_euclid(DAY),
+        };
+        // Buffers kept between slots: no allocation per slot.
+        let mut hits = std::mem::take(&mut self.scratch.hits);
+        let mut expired = std::mem::take(&mut self.scratch.expired);
+        let mut done = std::mem::take(&mut self.scratch.done);
+        hits.clear();
+        expired.clear();
+        done.clear();
+        for (i, p) in self.book.iter_mut().enumerate() {
+            let k = p.order.ticker.0;
+            let Some(bar) = current(k) else {
+                continue;
+            };
+            match p.attempt(bar, day_of(k, t)) {
+                Attempt::Fill { price, slip } => hits.push((i, price, slip)),
+                Attempt::Wait => {}
+                Attempt::Expire => expired.push(i),
+            }
+        }
+        // Sells free cash for buys. Book order is submission order.
+        hits.sort_by_key(|&(i, _, _)| (self.book[i].order.side == Side::Buy, i));
+
+        // Orders leaving the book, by book index. Few brackets per slot: a Vec.
+        done.resize(self.book.len(), false);
+        let mut spawned: Vec<Spawn> = Vec::new();
+        let mut filled_groups: Vec<OrderId> = Vec::new();
+        for &i in &expired {
+            let p = self.book[i].clone();
+            done[i] = true;
+            self.leave(&p, t, Some(UnfilledReason::Expired), &mut spawned);
+        }
+        for &(i, raw, slip) in &hits {
+            let p = self.book[i].clone();
+            if p.oco.is_some_and(|g| filled_groups.contains(&g)) {
+                continue; // its bracket sibling filled first: cancelled below
+            }
+            let Some(volume) = self.current(p.order.ticker.0).map(|b| b.volume() as f64) else {
+                continue;
+            };
+            let remaining = p.remaining();
+            let capacity = self
+                .config
+                .volume_limit
+                .map_or(f64::INFINITY, |f| f * volume);
+            let quantity = remaining.min(capacity);
+            let complete = quantity >= remaining - DUST;
+            let tif = p.order.time_in_force;
+            let immediate = matches!(tif, TimeInForce::IOC | TimeInForce::FOK);
+            if quantity <= DUST || (!complete && tif == TimeInForce::FOK) {
+                if immediate {
+                    done[i] = true;
+                    self.leave(&p, t, Some(UnfilledReason::Expired), &mut spawned);
+                }
+                continue;
+            }
+            if !complete && tif == TimeInForce::AON {
+                continue;
+            }
+            match self.execute(&p, quantity, raw, slip, t) {
+                Ok((fill, short)) => {
+                    self.book[i].record_fill(fill.quantity);
+                    if let Some(group) = p.oco {
+                        filled_groups.push(group);
+                    }
+                    let p = self.book[i].clone();
+                    if let Some(reason) = short {
+                        // Fitted to the cash: the rest cannot fill.
+                        done[i] = true;
+                        self.leave(&p, t, Some(reason), &mut spawned);
+                    } else if complete {
+                        done[i] = true;
+                        if p.legs.is_some() {
+                            spawned.push((p.clone(), p.filled, fill.price));
+                        }
+                    } else if tif == TimeInForce::IOC {
+                        done[i] = true;
+                        self.leave(&p, t, Some(UnfilledReason::Expired), &mut spawned);
+                    }
+                    self.result.fills.push(fill);
+                }
+                Err(reason) => {
+                    done[i] = true;
+                    self.leave(&p, t, Some(reason), &mut spawned);
+                }
+            }
+        }
+
+        // Cancel the other exits of every bracket that just exited.
+        if !filled_groups.is_empty() {
+            for (i, p) in self.book.iter().enumerate() {
+                if !done[i] && p.oco.is_some_and(|g| filled_groups.contains(&g)) {
+                    done[i] = true;
+                    self.result
+                        .unfilled
+                        .push(unfilled(p, t, UnfilledReason::BracketSibling));
+                }
+            }
+        }
+        let mut index = 0;
+        self.book.retain(|_| {
+            index += 1;
+            !done[index - 1]
+        });
+        self.scratch = Scratch {
+            hits,
+            expired,
+            done,
+        };
+        self.spawn(t, spawned);
+    }
+
+    /// Fills `quantity` of an order at `raw` (before slippage), if cash,
+    /// margin and position allow. With fit-to-cash, fills the largest
+    /// quantity they allow instead; the second value is then the reason
+    /// the rest cannot fill.
+    fn execute(
+        &mut self,
+        p: &Pending,
+        quantity: f64,
+        raw: f64,
+        slip: bool,
+        t: i64,
+    ) -> Result<(Fill, Option<UnfilledReason>), UnfilledReason> {
+        let order = p.order;
+        let k = order.ticker.0;
+        let c = self.config;
+        let fx = self.fx(k, true).ok_or(UnfilledReason::NoFxRate)?;
+        let slippage = if slip { c.slippage } else { 0.0 };
+        let price = match order.side {
+            Side::Buy => raw * (1.0 + slippage),
+            Side::Sell => raw * (1.0 - slippage),
+        };
+        let (quantity, short) = match self.allowed(order, quantity, price, fx) {
+            Ok(()) => (quantity, None),
+            Err(reason) if c.fit_to_cash => {
+                let fitted = self.fit(order, quantity, price, fx);
+                if fitted <= DUST {
+                    return Err(reason);
+                }
+                (fitted, Some(reason))
+            }
+            Err(reason) => return Err(reason),
+        };
+        let fee = self.fee(k, price * quantity * fx);
+        let delta = match order.side {
+            Side::Buy => quantity,
+            Side::Sell => -quantity,
+        };
+        let held = self.portfolio.position(order.ticker).quantity();
+        self.track(k, held, delta, price, fx, fee, t);
+        self.portfolio
+            .apply_fill(order.ticker, order.side, quantity, price, fx, fee);
+        let fill = Fill {
+            order_id: p.id,
+            ticker: order.ticker,
+            side: order.side,
+            quantity,
+            price,
+            fx,
+            fee,
+            timestamp: t,
+        };
+        Ok((fill, short))
+    }
+
+    /// Fee on a trade of `notional` (base currency) in ticker `k`, FX fee included.
+    fn fee(&self, k: usize, notional: f64) -> f64 {
+        let fx_fee = if self.fx_source[k].is_some() {
+            notional * self.config.fx_fee
+        } else {
+            0.0
+        };
+        self.config.fee.on(notional) + fx_fee
+    }
+
+    /// Whether cash, margin and position allow trading `quantity` at
+    /// `price` (instrument currency) and `fx`.
+    fn allowed(
+        &self,
+        order: Order,
+        quantity: f64,
+        price: f64,
+        fx: f64,
+    ) -> Result<(), UnfilledReason> {
+        let k = order.ticker.0;
+        let fee = self.fee(k, price * quantity * fx);
+        let held = self.portfolio.position(order.ticker).quantity();
+        let delta = match order.side {
+            Side::Buy => quantity,
+            Side::Sell => -quantity,
+        };
+        match self.config.margin {
+            None => match order.side {
+                Side::Buy if !self.portfolio.can_pay(price * quantity * fx + fee) => {
+                    Err(UnfilledReason::InsufficientFunds)
+                }
+                Side::Sell if quantity > held.max(0.0) + DUST => {
+                    Err(UnfilledReason::InsufficientPosition)
+                }
+                _ => Ok(()),
+            },
+            Some(m) => {
+                // Trades that cut exposure are always allowed.
+                let before = self.portfolio.gross_exposure();
+                let after = self.portfolio.gross_after(order.ticker, delta, price, fx);
+                let equity = self
+                    .portfolio
+                    .equity_after(order.ticker, delta, price, fx, fee);
+                if after > before + DUST && equity < m.initial * after {
+                    Err(UnfilledReason::InsufficientMargin)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    /// Largest quantity up to `quantity` that [`allowed`](Self::allowed)
+    /// accepts, rounded down to whole shares unless fractional.
+    fn fit(&self, order: Order, quantity: f64, price: f64, fx: f64) -> f64 {
+        let round = |q: f64| if self.config.fractional { q } else { q.floor() };
+        let (mut lo, mut hi) = (0.0, quantity);
+        for _ in 0..60 {
+            let mid = (lo + hi) / 2.0;
+            if self.allowed(order, mid, price, fx).is_ok() {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let fitted = round(lo);
+        if self.allowed(order, fitted, price, fx).is_ok() {
+            fitted
+        } else {
+            0.0
+        }
+    }
+
+    /// Updates the round trips with a fill of `delta` shares (signed) on a
+    /// position of `held` shares.
+    #[allow(clippy::too_many_arguments)]
+    fn track(&mut self, k: usize, held: f64, delta: f64, price: f64, fx: f64, fee: f64, t: i64) {
+        let quantity = delta.abs();
+        let closing = if held != 0.0 && held.signum() != delta.signum() {
+            quantity.min(held.abs())
+        } else {
+            0.0
+        };
+        let opening = quantity - closing;
+        // Cash received (negative when paying), in the base currency.
+        let flow = |q: f64| -delta.signum() * q * price * fx;
+
+        if closing > 0.0
+            && let Some(i) = self.open_trade[k]
+        {
+            let (_, exited) = &mut self.trade_qty[i];
+            let trade = &mut self.result.trades[i];
+            let part_fee = fee * closing / quantity;
+            trade.exit_price = Some(
+                (trade.exit_price.unwrap_or(0.0) * *exited + price * closing) / (*exited + closing),
+            );
+            *exited += closing;
+            trade.pnl += flow(closing) - part_fee;
+            trade.fees += part_fee;
+            if held.abs() - closing < DUST {
+                trade.exit_time = Some(t);
+                self.open_trade[k] = None;
+            }
+        }
+        if opening > DUST {
+            let i = match self.open_trade[k] {
+                Some(i) => i,
+                None => {
+                    self.result.trades.push(Trade {
+                        ticker: TickerId(k),
+                        direction: if delta > 0.0 {
+                            Direction::Long
+                        } else {
+                            Direction::Short
+                        },
+                        entry_time: t,
+                        exit_time: None,
+                        quantity: 0.0,
+                        entry_price: 0.0,
+                        exit_price: None,
+                        pnl: 0.0,
+                        fees: 0.0,
+                        cost: 0.0,
+                    });
+                    self.trade_qty.push((0.0, 0.0));
+                    let i = self.result.trades.len() - 1;
+                    self.open_trade[k] = Some(i);
+                    i
+                }
+            };
+            let (entered, _) = &mut self.trade_qty[i];
+            let trade = &mut self.result.trades[i];
+            let part_fee = fee * opening / quantity;
+            trade.entry_price =
+                (trade.entry_price * *entered + price * opening) / (*entered + opening);
+            *entered += opening;
+            trade.pnl += flow(opening) - part_fee;
+            trade.fees += part_fee;
+            trade.cost += price * opening * fx;
+            trade.quantity = trade.quantity.max((held + delta).abs());
+        }
+    }
+
+    /// Final result: open trades valued at their last price.
+    fn finish(mut self) -> BacktestResult {
+        for (k, open) in self.open_trade.iter().enumerate() {
+            if let Some(i) = *open {
+                self.result.trades[i].pnl += self.portfolio.position(TickerId(k)).market_value();
+            }
+        }
+        self.result.open_orders = self.book.iter().map(|p| (p.id, p.order)).collect();
+        self.result.portfolio = self.portfolio;
+        self.result
+    }
+}
+
+/// Record of an order leaving the book.
+fn unfilled(p: &Pending, t: i64, reason: UnfilledReason) -> Unfilled {
+    Unfilled {
+        order_id: p.id,
+        order: p.order,
+        filled: p.filled,
+        timestamp: t,
+        reason,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use time::OffsetDateTime;
+
+    use super::*;
+    use crate::backtest::config::{DateRange, Fee, FeeKind, Ticker};
+    use crate::backtest::order::{Bracket, Modify, OrderKind, TimeInForce};
+    use crate::data::{DataIssue, Interval, test_bar};
+    use crate::rule::{Payable, Rule, State, Stop};
+
+    const DAY: i64 = 86_400;
+
+    /// Payable from a closure, no state.
+    struct FnPay<F>(F);
+
+    impl<F: Fn(&mut Ctx) -> ControlFlow<Stop>> Payable for FnPay<F> {
+        type State = ();
+        fn execute(&self, ctx: &mut Ctx, _: &mut ()) -> ControlFlow<Stop> {
+            (self.0)(ctx)
+        }
+    }
+
+    fn config(tickers: Vec<Ticker>) -> Config {
+        let range = DateRange::new(
+            OffsetDateTime::from_unix_timestamp(0).unwrap(),
+            OffsetDateTime::from_unix_timestamp(1_000 * DAY).unwrap(),
+        )
+        .unwrap();
+        Config::new(tickers, Fee(FeeKind::Constant(0.0)), range, Interval::D1)
+    }
+
+    /// Flat bar at `price` on day `day`.
+    fn flat(day: i64, price: f64) -> Bar {
+        test_bar(day * DAY, price, price, price, price)
+    }
+
+    fn engine<R: Payable>(cfg: Config, rule: R, data: Vec<(&str, Vec<Bar>)>) -> Engine<R> {
+        let mut e = Engine::new(cfg, rule);
+        for (t, bars) in data {
+            e.add_data(t, bars).unwrap();
+        }
+        e
+    }
+
+    fn pass() -> ControlFlow<Stop> {
+        ControlFlow::Continue(())
+    }
+
+    #[test]
+    fn small_timestamp_mismatch_shares_one_slot() {
+        let seen = RefCell::new(Vec::new());
+        let rule = FnPay(|ctx: &mut Ctx| {
+            seen.borrow_mut().push((ctx.ticker_name(), ctx.timestamp()));
+            pass()
+        });
+        let e = engine(
+            config(vec!["NVDA", "AAPL"]),
+            rule,
+            vec![
+                ("NVDA", vec![test_bar(1_233_124, 1.0, 1.0, 1.0, 1.0)]),
+                ("AAPL", vec![test_bar(1_233_123, 1.0, 1.0, 1.0, 1.0)]),
+            ],
+        );
+        let result = e.run().unwrap();
+        let slot = Interval::D1.slot(1_233_124);
+        assert_eq!(*seen.borrow(), vec![("NVDA", slot), ("AAPL", slot)]);
+        assert_eq!(result.equity_curve.len(), 1);
+    }
+
+    #[test]
+    fn setup_errors() {
+        let rule = || FnPay(|_: &mut Ctx| pass());
+        let mut e = Engine::new(config(vec!["A"]), rule());
+        assert_eq!(
+            e.add_data("B", vec![flat(0, 1.0)]),
+            Err(SetupError::UnknownTicker("B".into()))
+        );
+        assert_eq!(e.run(), Err(SetupError::MissingData("A")));
+        e.add_data("A", vec![flat(0, 1.0), test_bar(DAY, 1.0, 1.0, 2.0, 1.0)])
+            .unwrap();
+        assert_eq!(
+            e.run(),
+            Err(SetupError::InvalidData {
+                ticker: "A",
+                timestamp: DAY,
+                issue: DataIssue::HighBelowLow
+            })
+        );
+        let e = Engine::new(config(vec!["A", "A"]), rule());
+        assert_eq!(e.run(), Err(SetupError::DuplicateTicker("A")));
+        let e = Engine::new(config(vec![]), rule());
+        assert_eq!(e.run(), Err(SetupError::NoData));
+    }
+
+    #[test]
+    fn tickers_run_only_on_their_own_bars() {
+        // B lists late (day 2) and skips day 3.
+        let seen = RefCell::new(Vec::new());
+        let rule = FnPay(|ctx: &mut Ctx| {
+            seen.borrow_mut()
+                .push((ctx.ticker_name(), ctx.timestamp() / DAY, ctx.series().len()));
+            pass()
+        });
+        let a = (0..5).map(|d| flat(d, 1.0)).collect();
+        let b = vec![flat(2, 1.0), flat(4, 1.0)];
+        engine(config(vec!["A", "B"]), rule, vec![("A", a), ("B", b)])
+            .run()
+            .unwrap();
+        assert_eq!(
+            *seen.borrow(),
+            vec![
+                ("A", 0, 1),
+                ("A", 1, 2),
+                ("A", 2, 3),
+                ("B", 2, 1),
+                ("A", 3, 4),
+                ("A", 4, 5),
+                ("B", 4, 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn state_is_per_ticker() {
+        #[derive(Default)]
+        struct Count(usize);
+        impl State for Count {}
+        struct Counter;
+        impl Payable for Counter {
+            type State = Count;
+            fn execute(&self, ctx: &mut Ctx, state: &mut Count) -> ControlFlow<Stop> {
+                state.0 += 1;
+                assert_eq!(state.0, ctx.series().len(), "{}", ctx.ticker_name());
+                pass()
+            }
+        }
+        let a = (0..5).map(|d| flat(d, 1.0)).collect();
+        let b = vec![flat(1, 1.0), flat(3, 1.0)];
+        engine(config(vec!["A", "B"]), Counter, vec![("A", a), ("B", b)])
+            .run()
+            .unwrap();
+    }
+
+    #[test]
+    fn market_order_fills_at_next_open() {
+        let rule = FnPay(|ctx: &mut Ctx| {
+            if ctx.series().len() == 1 {
+                ctx.buy(10.0);
+            }
+            pass()
+        });
+        let bars = vec![
+            test_bar(0, 10.0, 10.0, 10.0, 10.0),
+            test_bar(DAY, 11.0, 13.0, 11.0, 12.0),
+        ];
+        let r = engine(
+            config(vec!["A"]).with_cash(1_000.0),
+            rule,
+            vec![("A", bars)],
+        )
+        .run()
+        .unwrap();
+        assert_eq!(r.fills.len(), 1);
+        assert_eq!((r.fills[0].price, r.fills[0].timestamp), (11.0, DAY));
+        // Day 1: 1000 - 110 cash + 10 shares at the 12 close.
+        let equity: Vec<(i64, f64)> = r
+            .equity_curve
+            .iter()
+            .map(|p| (p.timestamp, p.equity))
+            .collect();
+        assert_eq!(equity, vec![(0, 1_000.0), (DAY, 1_010.0)]);
+    }
+
+    #[test]
+    fn fees_and_slippage() {
+        let rule = FnPay(|ctx: &mut Ctx| {
+            if ctx.series().len() == 1 {
+                ctx.buy(10.0);
+            }
+            pass()
+        });
+        let mut cfg = config(vec!["A"]).with_cash(1_000.0).with_slippage(0.01);
+        cfg.fee = Fee(FeeKind::Percentage(0.001));
+        let r = engine(cfg, rule, vec![("A", vec![flat(0, 10.0), flat(1, 10.0)])])
+            .run()
+            .unwrap();
+        let f = r.fills[0];
+        assert!((f.price - 10.1).abs() < 1e-9);
+        assert!((f.fee - 0.101).abs() < 1e-9);
+        assert!((r.portfolio.cash() - (1_000.0 - 101.0 - 0.101)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn insufficient_funds_and_position() {
+        let rule = FnPay(|ctx: &mut Ctx| {
+            if ctx.series().len() == 1 {
+                ctx.buy(2_000.0); // 20_000 > the default 10_000 cash
+                ctx.sell(1.0);
+            }
+            pass()
+        });
+        let r = engine(
+            config(vec!["A"]),
+            rule,
+            vec![("A", vec![flat(0, 10.0), flat(1, 10.0)])],
+        )
+        .run()
+        .unwrap();
+        let reasons: Vec<_> = r.unfilled.iter().map(|u| u.reason).collect();
+        assert_eq!(
+            reasons,
+            vec![
+                UnfilledReason::InsufficientPosition,
+                UnfilledReason::InsufficientFunds
+            ]
+        );
+        assert!(r.fills.is_empty());
+    }
+
+    #[test]
+    fn sells_free_cash_for_buys_on_the_same_slot() {
+        // Day 0: buy A with all cash. Day 1: sell A, buy B. Both fill day 2.
+        let rule = FnPay(|ctx: &mut Ctx| {
+            let day = ctx.timestamp() / DAY;
+            match (ctx.ticker_name(), day) {
+                ("A", 0) => _ = ctx.buy(100.0),
+                ("B", 1) => _ = ctx.buy(100.0),
+                ("A", 1) => _ = ctx.sell(100.0),
+                _ => {}
+            }
+            pass()
+        });
+        let bars = || (0..3).map(|d| flat(d, 10.0)).collect();
+        // B is listed first: without sells-first, its buy would fail.
+        let r = engine(
+            config(vec!["B", "A"]).with_cash(1_000.0),
+            rule,
+            vec![("A", bars()), ("B", bars())],
+        )
+        .run()
+        .unwrap();
+        assert!(r.unfilled.is_empty(), "{:?}", r.unfilled);
+        assert_eq!(r.fills.len(), 3);
+        assert!(r.portfolio.holds(TickerId(0)));
+        assert!(!r.portfolio.holds(TickerId(1)));
+    }
+
+    #[test]
+    fn bracket_stop_cancels_take_profit() {
+        let rule = FnPay(|ctx: &mut Ctx| {
+            if ctx.series().len() == 1 {
+                ctx.submit_bracket(Bracket {
+                    entry: Order::market(ctx.ticker(), Side::Buy, 1.0),
+                    take_profit: Some(OrderKind::Limit { price: 12.0 }),
+                    stop_loss: Some(OrderKind::Stop { trigger: 9.0 }),
+                });
+            }
+            pass()
+        });
+        let bars = vec![
+            flat(0, 10.0),
+            flat(1, 10.0),                             // entry fills at 10
+            test_bar(2 * DAY, 10.0, 11.0, 8.0, 8.5),   // stop hits at 9
+            test_bar(3 * DAY, 13.0, 13.0, 13.0, 13.0), // take profit would hit
+        ];
+        let r = engine(config(vec!["A"]), rule, vec![("A", bars)])
+            .run()
+            .unwrap();
+        let prices: Vec<f64> = r.fills.iter().map(|f| f.price).collect();
+        assert_eq!(prices, vec![10.0, 9.0]);
+        assert_eq!(r.unfilled.len(), 1);
+        assert_eq!(r.unfilled[0].reason, UnfilledReason::BracketSibling);
+        assert!(r.open_orders.is_empty());
+    }
+
+    #[test]
+    fn bracket_stop_wins_when_both_exits_hit_one_bar() {
+        let rule = FnPay(|ctx: &mut Ctx| {
+            if ctx.series().len() == 1 {
+                ctx.submit_bracket(Bracket {
+                    entry: Order::market(ctx.ticker(), Side::Buy, 1.0),
+                    take_profit: Some(OrderKind::Limit { price: 12.0 }),
+                    stop_loss: Some(OrderKind::Stop { trigger: 9.0 }),
+                });
+            }
+            pass()
+        });
+        let bars = vec![
+            flat(0, 10.0),
+            flat(1, 10.0),
+            test_bar(2 * DAY, 10.0, 13.0, 8.0, 10.0),
+        ];
+        let r = engine(config(vec!["A"]), rule, vec![("A", bars)])
+            .run()
+            .unwrap();
+        assert_eq!(r.fills.last().map(|f| f.price), Some(9.0));
+    }
+
+    #[test]
+    fn day_order_expires() {
+        let rule = FnPay(|ctx: &mut Ctx| {
+            if ctx.series().len() == 1 {
+                let o = Order::new(
+                    ctx.ticker(),
+                    Side::Buy,
+                    OrderKind::Limit { price: 5.0 },
+                    1.0,
+                )
+                .with_time_in_force(TimeInForce::Day);
+                ctx.submit(o);
+            }
+            pass()
+        });
+        let bars = (0..3).map(|d| flat(d, 10.0)).collect();
+        let r = engine(config(vec!["A"]), rule, vec![("A", bars)])
+            .run()
+            .unwrap();
+        assert_eq!(r.unfilled.len(), 1);
+        assert_eq!(
+            (r.unfilled[0].reason, r.unfilled[0].timestamp),
+            (UnfilledReason::Expired, 2 * DAY)
+        );
+    }
+
+    #[test]
+    fn fail_and_veto_withdraw_orders() {
+        let buy_then = |stop: Stop| {
+            FnPay(move |ctx: &mut Ctx| {
+                ctx.buy(1.0);
+                ControlFlow::Break(match stop {
+                    Stop::Fail => Stop::Fail,
+                    Stop::Veto => Stop::Veto,
+                })
+            })
+        };
+        let bars = || vec![flat(0, 10.0), flat(1, 10.0)];
+        // A Fail at the top withdraws the payable's orders.
+        let r = engine(config(vec!["A"]), buy_then(Stop::Fail), vec![("A", bars())])
+            .run()
+            .unwrap();
+        assert!(r.fills.is_empty());
+        // `then` and `also` contain a Fail: only the failing part is
+        // withdrawn, the rest goes through.
+        let keep = || {
+            FnPay(|ctx: &mut Ctx| {
+                ctx.buy(1.0);
+                pass()
+            })
+        };
+        let r = engine(
+            config(vec!["A"]),
+            buy_then(Stop::Fail).also(keep()),
+            vec![("A", bars())],
+        )
+        .run()
+        .unwrap();
+        assert_eq!(r.fills.len(), 1);
+        // A Veto withdraws everything of the ticker on this step.
+        let r = engine(
+            config(vec!["A"]),
+            keep().also(buy_then(Stop::Veto)),
+            vec![("A", bars())],
+        )
+        .run()
+        .unwrap();
+        assert!(r.fills.is_empty());
+    }
+
+    #[test]
+    fn rules_see_other_tickers_on_the_same_slot() {
+        let rule = FnPay(|ctx: &mut Ctx| {
+            let other = if ctx.ticker_name() == "A" { "B" } else { "A" };
+            let id = ctx.ticker_id(other).unwrap();
+            let last = ctx.series_of(id).last().map(|b| b.timestamp());
+            assert_eq!(last, Some(ctx.timestamp()));
+            pass()
+        });
+        let bars = || (0..3).map(|d| flat(d, 1.0)).collect();
+        engine(
+            config(vec!["A", "B"]),
+            rule,
+            vec![("A", bars()), ("B", bars())],
+        )
+        .run()
+        .unwrap();
+    }
+
+    #[test]
+    fn delisted_position_keeps_last_close() {
+        let rule = FnPay(|ctx: &mut Ctx| {
+            if ctx.ticker_name() == "B" && ctx.series().len() == 1 {
+                ctx.buy(10.0);
+            }
+            pass()
+        });
+        let a = (0..4).map(|d| flat(d, 1.0)).collect();
+        let b = vec![flat(0, 10.0), flat(1, 20.0)]; // no bar after day 1
+        let cfg = config(vec!["A", "B"]).with_cash(1_000.0);
+        let r = engine(cfg, rule, vec![("A", a), ("B", b)]).run().unwrap();
+        // Bought 10 at 20 on day 1. Valued at 20 on days 2 and 3.
+        let equity: Vec<f64> = r.equity_curve.iter().map(|p| p.equity).collect();
+        assert_eq!(equity, vec![1_000.0; 4]);
+        let pos = r.portfolio.position(TickerId(1));
+        assert_eq!(
+            (pos.last_price(), pos.last_update()),
+            (Some(20.0), Some(DAY))
+        );
+    }
+
+    #[test]
+    fn runs_are_repeatable() {
+        let rule = FnPay(|ctx: &mut Ctx| {
+            ctx.buy(1.0);
+            pass()
+        });
+        let bars = || (0..5).map(|d| flat(d, 10.0 + d as f64)).collect();
+        let e = engine(
+            config(vec!["A", "B"]),
+            rule,
+            vec![("A", bars()), ("B", bars())],
+        );
+        assert_eq!(e.run(), e.run());
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn parallel_matches_sequential() {
+        use crate::indicator::{Indicator, Source, ema::Ema, rsi::Rsi, sma::Sma};
+        let entry = Ema::new(5)
+            .crosses_above(Sma::new(10))
+            .and(Rsi::new(7).below(70.0))
+            .then(FnPay(|ctx: &mut Ctx| {
+                if !ctx.portfolio().holds(ctx.ticker()) {
+                    ctx.buy(1.0);
+                }
+                pass()
+            }));
+        let exit = Source::Close
+            .below(Sma::new(10))
+            .then(FnPay(|ctx: &mut Ctx| {
+                let q = ctx.portfolio().position(ctx.ticker()).quantity();
+                if q > 0.0 {
+                    ctx.sell(q);
+                }
+                pass()
+            }));
+        let names: Vec<Ticker> = vec!["A", "B", "C", "D", "E", "F"];
+        let data = names
+            .iter()
+            .enumerate()
+            .map(|(k, &n)| {
+                let bars = (0..300)
+                    .map(|d| flat(d, 100.0 + ((d + 7 * k as i64) as f64 * 0.15).sin() * 10.0))
+                    .collect();
+                (n, bars)
+            })
+            .collect();
+        let e = engine(config(names), entry.also(exit), data);
+        let sequential = e.run().unwrap();
+        assert!(!sequential.fills.is_empty());
+        assert_eq!(e.run_parallel().unwrap(), sequential);
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn parallel_reports_first_error_in_config_order() {
+        let rule = FnPay(|_: &mut Ctx| pass());
+        let bad = |day| vec![test_bar(day * DAY, 1.0, 1.0, 2.0, 1.0)];
+        let e = engine(
+            config(vec!["A", "B", "C"]),
+            rule,
+            vec![("A", vec![flat(0, 1.0)]), ("B", bad(1)), ("C", bad(2))],
+        );
+        assert_eq!(e.run_parallel(), e.run());
+        assert!(matches!(
+            e.run(),
+            Err(SetupError::InvalidData { ticker: "B", .. })
+        ));
+    }
+
+    // --- Cross-ticker indicators and references ---------------------------
+
+    #[test]
+    fn of_reads_another_ticker_and_references_are_not_traded() {
+        use crate::indicator::{Indicator, Source};
+        let seen = RefCell::new(Vec::new());
+        // A acts while SPY's close is above 10: from day 2 on.
+        let rule = Source::Close
+            .of("SPY")
+            .above(10.0)
+            .then(FnPay(|ctx: &mut Ctx| {
+                seen.borrow_mut()
+                    .push((ctx.ticker_name(), ctx.timestamp() / DAY));
+                ctx.buy(1.0);
+                pass()
+            }));
+        let spy = vec![flat(0, 9.0), flat(1, 9.0), flat(2, 11.0), flat(3, 12.0)];
+        let a = (0..4).map(|d| flat(d, 5.0)).collect();
+        let cfg = config(vec!["A"]).with_references(vec!["SPY"]);
+        let r = engine(cfg, rule, vec![("A", a), ("SPY", spy)])
+            .run()
+            .unwrap();
+        // Never called on SPY; on A only once SPY is above 10.
+        assert_eq!(*seen.borrow(), vec![("A", 2), ("A", 3)]);
+        assert_eq!(r.fills.len(), 1);
+    }
+
+    #[test]
+    fn orders_on_references_are_invalid() {
+        let rule = FnPay(|ctx: &mut Ctx| {
+            let spy = ctx.ticker_id("SPY").unwrap();
+            ctx.submit(Order::market(spy, Side::Buy, 1.0));
+            pass()
+        });
+        let cfg = config(vec!["A"]).with_references(vec!["SPY"]);
+        let data = vec![("A", vec![flat(0, 1.0)]), ("SPY", vec![flat(0, 1.0)])];
+        let r = engine(cfg, rule, data).run().unwrap();
+        assert_eq!(r.unfilled[0].reason, UnfilledReason::Invalid);
+    }
+
+    // --- Warm-up, unfinished bars, data policy ------------------------------
+
+    #[test]
+    fn warmup_feeds_indicators_but_does_not_trade() {
+        use crate::backtest::config::Warmup;
+        use crate::indicator::{Indicator, Source, sma::Sma};
+        let calls = RefCell::new(Vec::new());
+        let rule = Source::Close
+            .above(Sma::new(3))
+            .then(FnPay(|ctx: &mut Ctx| {
+                calls
+                    .borrow_mut()
+                    .push((ctx.timestamp() / DAY, ctx.series().len()));
+                pass()
+            }));
+        // Rising prices: close > SMA(3) as soon as 3 bars exist.
+        let bars = (0..10).map(|d| flat(d, 1.0 + d as f64)).collect();
+        let mut cfg = config(vec!["A"]).with_warmup(Warmup::Bars(4));
+        cfg.date_range = DateRange::new(
+            OffsetDateTime::from_unix_timestamp(6 * DAY).unwrap(),
+            OffsetDateTime::from_unix_timestamp(10 * DAY).unwrap(),
+        )
+        .unwrap();
+        let r = engine(cfg, rule, vec![("A", bars)]).run().unwrap();
+        // First call on day 6, which already sees 4 warm-up bars + itself.
+        assert_eq!(calls.borrow().first(), Some(&(6, 5)));
+        assert_eq!(r.equity_curve.first().map(|p| p.timestamp), Some(6 * DAY));
+        assert_eq!(r.equity_curve.len(), 4);
+    }
+
+    #[test]
+    fn unfinished_bar_is_not_simulated() {
+        let mut cfg = config(vec!["A"]);
+        cfg.now = Some(2 * DAY + 3_600); // day 2 is still trading
+        let bars = (0..3).map(|d| flat(d, 1.0)).collect();
+        let r = engine(cfg, FnPay(|_: &mut Ctx| pass()), vec![("A", bars)])
+            .run()
+            .unwrap();
+        assert_eq!(r.equity_curve.len(), 2);
+    }
+
+    #[test]
+    fn lenient_policy_reports_dropped_bars() {
+        use crate::backtest::config::DataPolicy;
+        let bars = vec![
+            flat(0, 1.0),
+            test_bar(DAY, 0.0, 0.0, 0.0, 0.0),
+            flat(2, 1.0),
+        ];
+        let cfg = config(vec!["A"]).with_data_policy(DataPolicy::Lenient);
+        let r = engine(cfg, FnPay(|_: &mut Ctx| pass()), vec![("A", bars)])
+            .run()
+            .unwrap();
+        assert_eq!(r.equity_curve.len(), 2);
+        assert_eq!(r.data_warnings.len(), 1);
+        assert_eq!(r.data_warnings[0].issue, DataIssue::NonPositive);
+    }
+
+    // --- Cancel, modify, close -------------------------------------------
+
+    #[test]
+    fn cancel_and_modify() {
+        let rule = FnPay(|ctx: &mut Ctx| {
+            let day = ctx.timestamp() / DAY;
+            let limit = |p| OrderKind::Limit { price: p };
+            match day {
+                0 => {
+                    ctx.submit(Order::new(ctx.ticker(), Side::Buy, limit(5.0), 1.0));
+                    ctx.submit(Order::new(ctx.ticker(), Side::Buy, limit(6.0), 1.0));
+                }
+                1 => {
+                    let ids: Vec<OrderId> = ctx.pending_orders().map(|o| o.id).collect();
+                    ctx.cancel(ids[0]);
+                    // Raise the second limit to the market: fills on day 2.
+                    let change = Modify {
+                        kind: Some(limit(10.0)),
+                        ..Modify::default()
+                    };
+                    ctx.modify(ids[1], change);
+                }
+                _ => {}
+            }
+            pass()
+        });
+        let bars = (0..3).map(|d| flat(d, 10.0)).collect();
+        let r = engine(config(vec!["A"]), rule, vec![("A", bars)])
+            .run()
+            .unwrap();
+        assert_eq!(r.unfilled.len(), 1);
+        assert_eq!(
+            (r.unfilled[0].order_id, r.unfilled[0].reason),
+            (0, UnfilledReason::Cancelled)
+        );
+        assert_eq!(r.fills.len(), 1);
+        assert_eq!((r.fills[0].order_id, r.fills[0].timestamp), (1, 2 * DAY));
+    }
+
+    #[test]
+    fn invalid_modify_is_reported() {
+        let rule = FnPay(|ctx: &mut Ctx| {
+            if ctx.series().len() == 1 {
+                let limit = OrderKind::Limit { price: 1.0 };
+                ctx.submit(Order::new(ctx.ticker(), Side::Buy, limit, 1.0));
+            } else if let Some(o) = ctx.pending_orders().next() {
+                let change = Modify {
+                    quantity: Some(-1.0),
+                    ..Modify::default()
+                };
+                ctx.modify(o.id, change);
+            }
+            pass()
+        });
+        let bars = (0..2).map(|d| flat(d, 10.0)).collect();
+        let r = engine(config(vec!["A"]), rule, vec![("A", bars)])
+            .run()
+            .unwrap();
+        assert!(matches!(
+            r.events[..],
+            [Event::ModifyRejected { order_id: 0, .. }]
+        ));
+    }
+
+    #[test]
+    fn close_position_cancels_bracket_exits() {
+        let rule = FnPay(|ctx: &mut Ctx| {
+            match ctx.series().len() {
+                1 => {
+                    ctx.submit_bracket(Bracket {
+                        entry: Order::market(ctx.ticker(), Side::Buy, 1.0),
+                        take_profit: Some(OrderKind::Limit { price: 100.0 }),
+                        stop_loss: Some(OrderKind::Stop { trigger: 1.0 }),
+                    });
+                }
+                3 => _ = ctx.close_position(),
+                _ => {}
+            }
+            pass()
+        });
+        let bars = (0..5).map(|d| flat(d, 10.0)).collect();
+        let r = engine(config(vec!["A"]), rule, vec![("A", bars)])
+            .run()
+            .unwrap();
+        assert!(!r.portfolio.holds(TickerId(0)));
+        assert!(r.open_orders.is_empty());
+        let cancelled = r
+            .unfilled
+            .iter()
+            .filter(|u| u.reason == UnfilledReason::Cancelled)
+            .count();
+        assert_eq!(cancelled, 2);
+    }
+
+    // --- Shorts and margin --------------------------------------------------
+
+    #[test]
+    fn cash_account_cannot_short() {
+        let rule = FnPay(|ctx: &mut Ctx| {
+            if ctx.series().len() == 1 {
+                ctx.sell(1.0);
+            }
+            pass()
+        });
+        let bars = vec![flat(0, 10.0), flat(1, 10.0)];
+        let r = engine(config(vec!["A"]), rule, vec![("A", bars)])
+            .run()
+            .unwrap();
+        assert_eq!(r.unfilled[0].reason, UnfilledReason::InsufficientPosition);
+    }
+
+    #[test]
+    fn short_round_trip_on_margin() {
+        use crate::backtest::config::Margin;
+        use crate::result::Direction;
+        let rule = FnPay(|ctx: &mut Ctx| {
+            match ctx.series().len() {
+                1 => _ = ctx.sell(10.0),
+                3 => _ = ctx.close_position(),
+                _ => {}
+            }
+            pass()
+        });
+        // Short at 20, cover at 15.
+        let bars = vec![flat(0, 20.0), flat(1, 20.0), flat(2, 15.0), flat(3, 15.0)];
+        let cfg = config(vec!["A"])
+            .with_cash(1_000.0)
+            .with_margin(Margin::reg_t());
+        let r = engine(cfg, rule, vec![("A", bars)]).run().unwrap();
+        assert_eq!(r.fills.len(), 2);
+        let t = r.trades[0];
+        assert_eq!(t.direction, Direction::Short);
+        assert_eq!((t.entry_price, t.exit_price), (20.0, Some(15.0)));
+        assert!((t.pnl - 50.0).abs() < 1e-9);
+        assert!((r.portfolio.cash() - 1_050.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn initial_margin_limits_leverage() {
+        use crate::backtest::config::Margin;
+        let rule = FnPay(|ctx: &mut Ctx| {
+            if ctx.series().len() == 1 {
+                ctx.buy(150.0); // 1500 of exposure on 1000 equity: 1.5x, allowed
+                ctx.buy(100.0); // would reach 2.5x: refused at 50% initial
+            }
+            pass()
+        });
+        let cfg = config(vec!["A"])
+            .with_cash(1_000.0)
+            .with_margin(Margin::reg_t());
+        let bars = vec![flat(0, 10.0), flat(1, 10.0)];
+        let r = engine(cfg, rule, vec![("A", bars)]).run().unwrap();
+        assert_eq!(r.fills.len(), 1);
+        assert_eq!(r.unfilled[0].reason, UnfilledReason::InsufficientMargin);
+        assert!(r.portfolio.cash() < 0.0, "borrowed cash");
+    }
+
+    #[test]
+    fn margin_call_liquidates() {
+        use crate::backtest::config::Margin;
+        let rule = FnPay(|ctx: &mut Ctx| {
+            if ctx.series().len() == 1 {
+                ctx.buy(200.0); // 2x leverage
+            }
+            pass()
+        });
+        // The price falls to 6: equity 2000 - 800 = ... below 25% of exposure.
+        let bars = vec![
+            flat(0, 10.0),
+            flat(1, 10.0),
+            flat(2, 6.0),
+            flat(3, 6.0),
+            flat(4, 6.0),
+        ];
+        let cfg = config(vec!["A"])
+            .with_cash(1_000.0)
+            .with_margin(Margin::reg_t());
+        let r = engine(cfg, rule, vec![("A", bars)]).run().unwrap();
+        // Hit during the bar of day 2: closed at once, at that bar's low.
+        assert!(matches!(
+            r.events[..],
+            [Event::MarginCall { timestamp, intrabar: true, .. }] if timestamp == 2 * DAY
+        ));
+        assert!(!r.portfolio.holds(TickerId(0)));
+        let last = r.fills.last().unwrap();
+        assert_eq!((last.timestamp, last.price), (2 * DAY, 6.0));
+    }
+
+    #[test]
+    fn interest_and_borrow_fees_accrue() {
+        use crate::backtest::config::Margin;
+        let rule = FnPay(|ctx: &mut Ctx| {
+            if ctx.series().len() == 1 {
+                ctx.sell(10.0);
+            }
+            pass()
+        });
+        let bars = (0..3).map(|d| flat(d, 100.0)).collect();
+        let margin = Margin::reg_t().with_borrow_rate(0.365_25);
+        let cfg = config(vec!["A"]).with_cash(1_000.0).with_margin(margin);
+        let r = engine(cfg, rule, vec![("A", bars)]).run().unwrap();
+        // Short 1000 of value for one day at 36.525%/year = 1.0.
+        assert!((r.portfolio.cash() - (2_000.0 - 1.0)).abs() < 1e-9);
+        assert!((r.trades[0].pnl + 1.0).abs() < 1e-9);
+    }
+
+    // --- Partial fills --------------------------------------------------------
+
+    #[test]
+    fn volume_limit_splits_fills() {
+        // Volume 1000 per bar, 10% limit: 100 shares per bar.
+        let tif_rule = |tif: TimeInForce| {
+            FnPay(move |ctx: &mut Ctx| {
+                if ctx.series().len() == 1 {
+                    let order =
+                        Order::market(ctx.ticker(), Side::Buy, 250.0).with_time_in_force(tif);
+                    ctx.submit(order);
+                }
+                pass()
+            })
+        };
+        let bars = || (0..5).map(|d| flat(d, 1.0)).collect::<Vec<_>>();
+        let run = |tif| {
+            let cfg = config(vec!["A"]).with_volume_limit(0.1);
+            engine(cfg, tif_rule(tif), vec![("A", bars())])
+                .run()
+                .unwrap()
+        };
+        let qty = |r: &BacktestResult| r.fills.iter().map(|f| f.quantity).collect::<Vec<_>>();
+        assert_eq!(qty(&run(TimeInForce::GTC)), vec![100.0, 100.0, 50.0]);
+        let ioc = run(TimeInForce::IOC);
+        assert_eq!(qty(&ioc), vec![100.0]);
+        assert_eq!(
+            (ioc.unfilled[0].reason, ioc.unfilled[0].filled),
+            (UnfilledReason::Expired, 100.0)
+        );
+        assert!(run(TimeInForce::FOK).fills.is_empty());
+        let aon = run(TimeInForce::AON);
+        assert!(aon.fills.is_empty() && aon.open_orders.len() == 1);
+    }
+
+    // --- Currencies -------------------------------------------------------
+
+    #[test]
+    fn foreign_ticker_converts_at_fx() {
+        let rule = FnPay(|ctx: &mut Ctx| {
+            if ctx.ticker_name() == "SAP" && ctx.series().len() == 1 {
+                ctx.buy(10.0);
+            }
+            pass()
+        });
+        let sap = (0..3).map(|d| flat(d, 100.0)).collect();
+        // EURUSD 1.1, then 1.2.
+        let fx = vec![flat(0, 1.1), flat(1, 1.1), flat(2, 1.2)];
+        let cfg = config(vec!["SAP"])
+            .with_cash(10_000.0)
+            .with_currency("SAP", "EUR")
+            .with_fx("EUR", "EURUSD")
+            .with_fx_fee(0.001);
+        let r = engine(cfg, rule, vec![("SAP", sap), ("EURUSD", fx)])
+            .run()
+            .unwrap();
+        let f = r.fills[0];
+        assert_eq!((f.price, f.fx), (100.0, 1.1));
+        assert!((f.fee - 1.1).abs() < 1e-9, "0.1% of 1100");
+        // 10 * 100 EUR at 1.2 on the last close.
+        let last = r.equity_curve.last().unwrap();
+        assert!((last.equity - (10_000.0 - 1_100.0 - 1.1 + 1_200.0)).abs() < 1e-9);
+        assert!((r.trades[0].pnl - (100.0 - 1.1)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn missing_fx_is_a_setup_error() {
+        let cfg = config(vec!["SAP"]).with_currency("SAP", "EUR");
+        let e = engine(
+            cfg,
+            FnPay(|_: &mut Ctx| pass()),
+            vec![("SAP", vec![flat(0, 1.0)])],
+        );
+        assert_eq!(e.run(), Err(SetupError::MissingFx("EUR")));
+    }
+
+    // --- Round trips --------------------------------------------------------
+
+    #[test]
+    fn flip_closes_one_trade_and_opens_another() {
+        use crate::backtest::config::Margin;
+        use crate::result::Direction;
+        let rule = FnPay(|ctx: &mut Ctx| {
+            match ctx.series().len() {
+                1 => _ = ctx.buy(10.0),
+                2 => _ = ctx.sell(15.0), // flat, then 5 short
+                _ => {}
+            }
+            pass()
+        });
+        let bars = vec![flat(0, 10.0), flat(1, 10.0), flat(2, 12.0), flat(3, 11.0)];
+        let cfg = config(vec!["A"]).with_margin(Margin::reg_t());
+        let r = engine(cfg, rule, vec![("A", bars)]).run().unwrap();
+        assert_eq!(r.trades.len(), 2);
+        let (long, short) = (r.trades[0], r.trades[1]);
+        assert_eq!(
+            (long.direction, long.exit_time),
+            (Direction::Long, Some(2 * DAY))
+        );
+        assert!((long.pnl - 20.0).abs() < 1e-9);
+        assert_eq!(
+            (short.direction, short.exit_time, short.quantity),
+            (Direction::Short, None, 5.0)
+        );
+        // Open short from 12, marked at 11.
+        assert!((short.pnl - 5.0).abs() < 1e-9);
+    }
+
+    // --- Unknown tickers, shared computation ------------------------------
+
+    #[test]
+    fn unknown_ticker_in_of_is_a_setup_error() {
+        use crate::indicator::{Indicator, Source};
+        let rule = Source::Close
+            .of("TYPO")
+            .above(1.0)
+            .then(FnPay(|_: &mut Ctx| pass()));
+        let e = engine(config(vec!["A"]), rule, vec![("A", vec![flat(0, 1.0)])]);
+        assert_eq!(e.run(), Err(SetupError::UnknownTicker("TYPO".into())));
+    }
+
+    #[test]
+    fn shared_indicators_are_computed_once() {
+        use crate::indicator::{Memo, Series, cached_history, macd::Macd};
+        let bars: Vec<Bar> = (0..60)
+            .map(|d| flat(d, 10.0 + (d as f64 * 0.3).sin()))
+            .collect();
+        let memo = Memo::default();
+        let series = Series::new(&bars).with_memo(&memo);
+        let a = cached_history(&Macd::default(), &series);
+        let b = cached_history(&Macd::default(), &series);
+        assert_eq!(a, b);
+        // The MACD and its close input; the second call added nothing.
+        assert_eq!(format!("{memo:?}"), "Memo { entries: 2 }");
+        // Different parameters are a different entry; the input is shared.
+        cached_history(&Macd::new(5, 10, 3), &series);
+        assert_eq!(format!("{memo:?}"), "Memo { entries: 3 }");
+    }
+
+    // --- Sizing and fit to cash -------------------------------------------
+
+    #[test]
+    fn sizing_helpers() {
+        let rule = FnPay(|ctx: &mut Ctx| {
+            match ctx.series().len() {
+                1 => _ = ctx.buy_percent(0.25),   // 2500 at 30 -> 83 shares
+                2 => _ = ctx.target_percent(0.1), // down to 1000 -> 33 shares
+                3 => assert_eq!(ctx.risk_size(100.0, 2.0), 50.0),
+                _ => {}
+            }
+            pass()
+        });
+        let bars = (0..4).map(|d| flat(d, 30.0)).collect();
+        let r = engine(config(vec!["A"]), rule, vec![("A", bars)])
+            .run()
+            .unwrap();
+        let qty: Vec<f64> = r.fills.iter().map(|f| f.quantity).collect();
+        assert_eq!(qty, vec![83.0, 50.0]);
+        assert_eq!(r.portfolio.position(TickerId(0)).quantity(), 33.0);
+    }
+
+    #[test]
+    fn fit_to_cash_fills_what_cash_allows() {
+        let rule = FnPay(|ctx: &mut Ctx| {
+            if ctx.series().len() == 1 {
+                ctx.buy(1_000.0); // 30_000 wanted, 10_000 available
+            }
+            pass()
+        });
+        let bars = (0..2).map(|d| flat(d, 30.0)).collect();
+        let mut cfg = config(vec!["A"]).with_fit_to_cash(true);
+        cfg.fee = Fee(FeeKind::Constant(10.0));
+        let r = engine(cfg, rule, vec![("A", bars)]).run().unwrap();
+        // (10_000 - 10 fee) / 30 = 333 whole shares.
+        assert_eq!(r.fills[0].quantity, 333.0);
+        assert_eq!(r.unfilled[0].reason, UnfilledReason::InsufficientFunds);
+        assert_eq!(r.unfilled[0].filled, 333.0);
+        assert!(r.portfolio.cash() >= 0.0);
+    }
+
+    // --- Corporate actions ------------------------------------------------
+
+    #[test]
+    fn dividends_are_paid_and_charged() {
+        use crate::backtest::config::Margin;
+        use crate::data::{CorporateAction, CorporateActionKind};
+        let rule = FnPay(|ctx: &mut Ctx| {
+            if ctx.series().len() == 1 {
+                match ctx.ticker_name() {
+                    "L" => _ = ctx.buy(10.0),
+                    _ => _ = ctx.sell(10.0),
+                }
+            }
+            pass()
+        });
+        let bars = || (0..4).map(|d| flat(d, 10.0)).collect::<Vec<_>>();
+        let cfg = config(vec!["L", "S"]).with_margin(Margin::reg_t());
+        let mut e = engine(cfg, rule, vec![("L", bars()), ("S", bars())]);
+        let dividend = vec![CorporateAction {
+            timestamp: 2 * DAY + 3_600, // ex-date during day 2
+            kind: CorporateActionKind::Dividend { amount: 0.5 },
+        }];
+        e.add_corporate_actions("L", dividend.clone()).unwrap();
+        e.add_corporate_actions("S", dividend).unwrap();
+        let r = e.run().unwrap();
+        let paid: Vec<f64> = r
+            .events
+            .iter()
+            .filter_map(|ev| match ev {
+                Event::Dividend { amount, .. } => Some(*amount),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(paid, vec![5.0, -5.0]);
+        let pnl = |k| {
+            r.trades
+                .iter()
+                .find(|t| t.ticker == TickerId(k))
+                .unwrap()
+                .pnl
+        };
+        assert!((pnl(0) - 5.0).abs() < 1e-9, "long receives");
+        assert!((pnl(1) + 5.0).abs() < 1e-9, "short pays");
+    }
+
+    #[test]
+    fn split_adjusts_position_and_orders() {
+        use crate::data::{CorporateAction, CorporateActionKind};
+        let rule = FnPay(|ctx: &mut Ctx| {
+            if ctx.series().len() == 1 {
+                ctx.buy(10.0);
+                let stop = OrderKind::Stop { trigger: 80.0 };
+                ctx.submit(Order::new(ctx.ticker(), Side::Sell, stop, 10.0));
+            }
+            pass()
+        });
+        // 4-for-1 on day 2: 100 -> 25.
+        let bars = vec![flat(0, 100.0), flat(1, 100.0), flat(2, 25.0), flat(3, 25.0)];
+        let mut e = engine(config(vec!["A"]), rule, vec![("A", bars)]);
+        e.add_corporate_actions(
+            "A",
+            vec![CorporateAction {
+                timestamp: 2 * DAY,
+                kind: CorporateActionKind::Split { ratio: 4.0 },
+            }],
+        )
+        .unwrap();
+        let r = e.run().unwrap();
+        let pos = r.portfolio.position(TickerId(0));
+        assert_eq!((pos.quantity(), pos.avg_price()), (40.0, Some(25.0)));
+        // The stop became a sell of 40 at 20: not hit by 25.
+        let (_, open) = r.open_orders[0];
+        assert_eq!(open.quantity, 40.0);
+        assert_eq!(open.kind, OrderKind::Stop { trigger: 20.0 });
+        // No value lost.
+        let equity: Vec<f64> = r.equity_curve.iter().map(|p| p.equity).collect();
+        assert_eq!(equity, vec![10_000.0; 4]);
+    }
+
+    #[test]
+    fn delisting_closes_position_and_stops_the_ticker() {
+        use crate::data::{CorporateAction, CorporateActionKind};
+        let calls = RefCell::new(0);
+        let rule = FnPay(|ctx: &mut Ctx| {
+            *calls.borrow_mut() += 1;
+            if ctx.series().len() == 1 {
+                ctx.buy(10.0);
+                let limit = OrderKind::Limit { price: 1.0 };
+                ctx.submit(Order::new(ctx.ticker(), Side::Buy, limit, 1.0));
+            }
+            pass()
+        });
+        let bars = (0..5).map(|d| flat(d, 10.0)).collect();
+        let mut e = engine(config(vec!["A"]), rule, vec![("A", bars)]);
+        e.add_corporate_actions(
+            "A",
+            vec![CorporateAction {
+                timestamp: 3 * DAY,
+                kind: CorporateActionKind::Delisting { price: Some(4.0) },
+            }],
+        )
+        .unwrap();
+        let r = e.run().unwrap();
+        assert!(!r.portfolio.holds(TickerId(0)));
+        let last = r.fills.last().unwrap();
+        assert_eq!((last.price, last.timestamp), (4.0, 3 * DAY));
+        assert_eq!(r.unfilled[0].reason, UnfilledReason::Delisted);
+        assert_eq!(*calls.borrow(), 3, "no rule call from the delisting on");
+        assert_eq!(r.trades[0].exit_time, Some(3 * DAY));
+    }
+
+    #[test]
+    fn invalid_corporate_action_is_a_setup_error() {
+        use crate::data::{CorporateAction, CorporateActionKind};
+        let rule = FnPay(|_: &mut Ctx| pass());
+        let mut e = engine(config(vec!["A"]), rule, vec![("A", vec![flat(0, 1.0)])]);
+        e.add_corporate_actions(
+            "A",
+            vec![CorporateAction {
+                timestamp: 0,
+                kind: CorporateActionKind::Split { ratio: 0.0 },
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            e.run(),
+            Err(SetupError::InvalidCorporateAction {
+                ticker: "A",
+                timestamp: 0
+            })
+        );
+    }
+
+    // --- Sweep --------------------------------------------------------------
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn sweep_matches_individual_runs() {
+        use crate::indicator::{Indicator, Source, sma::Sma};
+        let build = |&p: &usize| {
+            Source::Close
+                .above(Sma::new(p))
+                .then(FnPay(|ctx: &mut Ctx| {
+                    if !ctx.portfolio().holds(ctx.ticker()) {
+                        ctx.buy(1.0);
+                    }
+                    pass()
+                }))
+        };
+        let bars = || -> Vec<Bar> {
+            (0..200)
+                .map(|d| flat(d, 100.0 + (d as f64 * 0.1).sin() * 10.0))
+                .collect()
+        };
+        let e = engine(config(vec!["A"]), build(&5), vec![("A", bars())]);
+        let periods = [5, 10, 30];
+        let results = e.sweep(&periods, build);
+        assert_eq!(results.len(), 3);
+        for (p, result) in periods.iter().zip(&results) {
+            let alone = engine(config(vec!["A"]), build(p), vec![("A", bars())]);
+            assert_eq!(result.as_ref().unwrap(), &alone.run().unwrap());
+        }
+        // A rule reading an unknown ticker fails on its own.
+        let bad = e.sweep(&[0], |_| {
+            Source::Close
+                .of("TYPO")
+                .above(1.0)
+                .then(FnPay(|_: &mut Ctx| pass()))
+        });
+        assert_eq!(bad[0], Err(SetupError::UnknownTicker("TYPO".into())));
+    }
+
+    // --- Cross-exchange visibility, sessions --------------------------------
+
+    #[test]
+    fn rules_only_see_bars_complete_by_their_own_close() {
+        // Same daily slot: EU opens 08:00 UTC, US 14:30 UTC (so it closes later).
+        let seen = RefCell::new(Vec::new());
+        let rule = FnPay(|ctx: &mut Ctx| {
+            let other = ctx
+                .ticker_id(if ctx.ticker_name() == "EU" {
+                    "US"
+                } else {
+                    "EU"
+                })
+                .unwrap();
+            seen.borrow_mut()
+                .push((ctx.ticker_name(), ctx.series_of(other).len()));
+            pass()
+        });
+        let eu = vec![test_bar(8 * 3_600, 1.0, 1.0, 1.0, 1.0)];
+        let us = vec![test_bar(14 * 3_600 + 1_800, 1.0, 1.0, 1.0, 1.0)];
+        engine(config(vec!["EU", "US"]), rule, vec![("EU", eu), ("US", us)])
+            .run()
+            .unwrap();
+        // EU does not see the US bar of its day; US sees the EU one.
+        assert_eq!(*seen.borrow(), vec![("EU", 0), ("US", 1)]);
+    }
+
+    #[test]
+    fn of_respects_completion_time() {
+        use crate::indicator::{Indicator, Source};
+        let rule = Source::Close
+            .of("US")
+            .above(0.0)
+            .then(FnPay(|ctx: &mut Ctx| {
+                ctx.buy(1.0);
+                pass()
+            }));
+        // One day each: EU's rule on day 0 cannot use the US close of day 0.
+        let eu = vec![
+            test_bar(8 * 3_600, 1.0, 1.0, 1.0, 1.0),
+            test_bar(DAY + 8 * 3_600, 1.0, 1.0, 1.0, 1.0),
+        ];
+        let us = vec![
+            test_bar(52_200, 1.0, 1.0, 1.0, 1.0),
+            test_bar(DAY + 52_200, 1.0, 1.0, 1.0, 1.0),
+        ];
+        let cfg = config(vec!["EU"]).with_references(vec!["US"]);
+        let r = engine(cfg, rule, vec![("EU", eu), ("US", us)])
+            .run()
+            .unwrap();
+        // Only day 1 sees a US value (day 0's), and its order never fills.
+        assert_eq!(r.open_orders.len(), 1);
+        assert!(r.unfilled.is_empty());
+    }
+
+    #[test]
+    fn session_offset_aligns_sydney_with_new_york() {
+        use time::UtcOffset;
+        let seen = RefCell::new(Vec::new());
+        let rule = FnPay(|ctx: &mut Ctx| {
+            seen.borrow_mut().push((ctx.ticker_name(), ctx.timestamp()));
+            pass()
+        });
+        let day = 10 * DAY;
+        let sydney = vec![test_bar(day - 3_600, 1.0, 1.0, 1.0, 1.0)]; // 23:00 UTC the day before
+        let new_york = vec![test_bar(day + 52_200, 1.0, 1.0, 1.0, 1.0)];
+        let cfg = config(vec!["AX", "US"])
+            .with_session_offset("AX", UtcOffset::from_hms(10, 0, 0).unwrap())
+            .with_session_offset("US", UtcOffset::from_hms(-5, 0, 0).unwrap());
+        engine(cfg, rule, vec![("AX", sydney), ("US", new_york)])
+            .run()
+            .unwrap();
+        assert_eq!(*seen.borrow(), vec![("AX", day), ("US", day)]);
+    }
+
+    // --- Names, dates, markets ------------------------------------------------
+
+    #[test]
+    fn names_are_interned_and_dynamic_names_work() {
+        use crate::backtest::config::intern;
+        let name = String::from("DYN");
+        assert!(std::ptr::eq(intern(&name), intern("DYN")));
+        let names: Vec<String> = vec!["X".into(), "Y".into()];
+        let cfg = config(vec![]);
+        let cfg = Config::new(names, cfg.fee, cfg.date_range, cfg.interval);
+        assert_eq!(cfg.tickers(), &["X", "Y"]);
+    }
+
+    #[test]
+    fn empty_date_range_is_an_error() {
+        let t = OffsetDateTime::from_unix_timestamp(DAY).unwrap();
+        let err = DateRange::new(t, t).unwrap_err();
+        assert_eq!((err.start, err.end), (t, t));
+        assert!(err.to_string().contains("empty date range"));
+    }
+
+    #[test]
+    fn of_is_computed_once_for_all_tickers() {
+        use crate::indicator::{Indicator, Market, Memo, Series, cached_history, sma::Sma};
+        let bars = |p: f64| -> Vec<Bar> { (0..30).map(|d| flat(d, p + d as f64)).collect() };
+        let names = ["A", "B", "SPY"];
+        let data = vec![bars(1.0), bars(2.0), bars(400.0)];
+        let memos: Vec<Memo> = (0..3).map(|_| Memo::default()).collect();
+        let market = Market::new(&names, &data).with_memos(&memos);
+        let spy_sma = Sma::new(5).of("SPY");
+        for k in 0..2 {
+            let series: Series = market.series(TickerId(k)).unwrap();
+            let h = cached_history(&spy_sma, &series);
+            assert_eq!(h.last().copied().flatten(), Some(400.0 + 27.0));
+        }
+        // SPY's SMA and close live in SPY's memo once, shared by A and B.
+        assert_eq!(format!("{:?}", memos[2]), "Memo { entries: 2 }");
+        assert_eq!(
+            spy_sma.value_in(&market.series(TickerId(0)).unwrap()),
+            Some(427.0)
+        );
+    }
+
+    // --- Sweep with configs -------------------------------------------------
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn sweep_with_varies_costs_but_not_data() {
+        let rule = || {
+            FnPay(|ctx: &mut Ctx| {
+                if ctx.series().len() == 1 {
+                    ctx.buy(10.0);
+                }
+                pass()
+            })
+        };
+        let bars: Vec<Bar> = (0..3).map(|d| flat(d, 10.0)).collect();
+        let e = engine(config(vec!["A"]), rule(), vec![("A", bars)]);
+        let fees = [0.0, 1.0, 5.0];
+        let results = e.sweep_with(&fees, |&fee, config| {
+            (config.with_fee(Fee(FeeKind::Constant(fee))), rule())
+        });
+        let cash: Vec<f64> = results
+            .iter()
+            .map(|r| r.as_ref().unwrap().portfolio.cash())
+            .collect();
+        assert_eq!(cash, vec![9_900.0, 9_899.0, 9_895.0]);
+        let bad = e.sweep_with(&[()], |_, config| {
+            (config.with_references(vec!["SPY"]), rule())
+        });
+        assert_eq!(bad[0], Err(SetupError::SweepChangesData));
+    }
+
+    // --- Quiet bars -------------------------------------------------------------
+
+    /// Forwards everything except `idle`, so the engine calls it on every bar.
+    struct Opaque<R>(R);
+
+    impl<R: Payable> Payable for Opaque<R> {
+        type State = R::State;
+        fn execute(&self, ctx: &mut Ctx, state: &mut R::State) -> ControlFlow<Stop> {
+            self.0.execute(ctx, state)
+        }
+        fn prepare(&self, series: &crate::indicator::Series<'_>, state: &mut R::State) {
+            self.0.prepare(series, state);
+        }
+    }
+
+    #[test]
+    fn skipping_quiet_bars_changes_nothing() {
+        use crate::indicator::{Indicator, Source, ema::Ema, rsi::Rsi, sma::Sma};
+        let strategy = || {
+            let entry = Source::Close
+                .above(Sma::new(20))
+                .and(
+                    Ema::new(5)
+                        .crosses_above(Ema::new(10))
+                        .or(Rsi::new(7).below(40.0)),
+                )
+                .then(FnPay(|ctx: &mut Ctx| {
+                    if !ctx.portfolio().holds(ctx.ticker()) {
+                        ctx.buy(1.0);
+                    }
+                    pass()
+                }));
+            let exit = Source::Close
+                .below(Sma::new(20))
+                .then(FnPay(|ctx: &mut Ctx| {
+                    ctx.close_position();
+                    pass()
+                }));
+            entry.also(exit)
+        };
+        let data = || {
+            ["A", "B", "C"]
+                .iter()
+                .enumerate()
+                .map(|(k, &n)| {
+                    let bars = (0..400)
+                        .map(|d| flat(d, 100.0 + ((d + 13 * k as i64) as f64 * 0.09).sin() * 15.0))
+                        .collect();
+                    (n, bars)
+                })
+                .collect::<Vec<_>>()
+        };
+        let skipped = engine(config(vec!["A", "B", "C"]), strategy(), data())
+            .run()
+            .unwrap();
+        let full = engine(config(vec!["A", "B", "C"]), Opaque(strategy()), data())
+            .run()
+            .unwrap();
+        assert!(skipped.fills.len() > 4, "test data must trade");
+        assert_eq!(skipped, full);
+    }
+}

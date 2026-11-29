@@ -1,0 +1,50 @@
+# woulda
+
+A Rust backtesting library: what *would* a strategy have done on past data?
+
+- **Composable strategies.** Conditions (rules, which cannot trade) combine with `.and`, `.or`
+  and `.not`; `rule.then(payable)` attaches an action that may open and close positions, and
+  `.also` chains actions. Conditions come from 19 indicators: SMA, EMA, WMA, RSI, MACD, Bollinger, ATR, ADX, Stochastic, CCI, OBV, MFI, VWAP,
+  PSAR, Keltner, Donchian and others. Indicators compare, combine (`.minus`, `.divided_by`),
+  nest (`Sma::new(10).on(Rsi::default())`) and read other tickers (`Rsi::default().of("SPY")`).
+- **Realistic engine.** Orders fill on the next bar, never on the bar they were decided on.
+  - Order types: market, limit, stop, stop-limit and trailing orders, plus brackets, time in
+    force, and cancel and modify.
+  - Costs: fees, slippage, and volume limits with partial fills.
+  - Accounts: cash, or margin with shorts, leverage, interest, borrow fees and margin calls.
+  - Several currencies, plus dividends, splits and delistings.
+- **Clean data handling.** Timestamps are snapped to the bar grid, bars are validated, history
+  before the start date warms up indicators, and today's unfinished bar is dropped. Yahoo
+  Finance download is built in.
+- **Fast.** Each indicator is computed once per run, and identical indicators are shared.
+  Per-ticker work runs in parallel (`run_parallel`), and so do parameter sweeps (`sweep`).
+- **Results.** Equity curve, fills, round-trip trades, events, and metrics (CAGR, Sharpe,
+  Sortino, drawdown, win rate and more).
+
+```rust
+let strategy = Source::Close
+    .above(Sma::new(200))
+    .and(Rsi::default().below(30.0))
+    .and(Rsi::default().of("SPY").above(45.0))
+    .then(MyBuy); // a Payable: the only part allowed to trade
+
+let config = Config::new(vec!["AAPL", "NVDA"], Fee(FeeKind::Constant(1.0)), range, Interval::D1)
+    .with_references(vec!["SPY"])
+    .with_warmup(Warmup::Bars(250));
+
+let mut engine = Engine::new(config, strategy);
+engine.fetch_data().await?;
+let result = engine.run_parallel()?;
+println!("{}", Metrics::compute(&result, 0.03));
+```
+
+The crate documentation (`cargo doc --open`) covers everything: how a run works, the fill
+model, writing your own indicators and rules. `tests/user.rs` is a full example on live data
+(it needs network access). `benches/engine.rs` benchmarks runs, parallel runs and sweeps on
+synthetic data with criterion:
+
+```sh
+cargo bench --bench engine
+```
+
+Features: `yahoo` (download data) and `parallel` (rayon), both on by default.
