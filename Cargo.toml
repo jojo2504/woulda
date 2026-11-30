@@ -2,7 +2,7 @@
 name = "woulda"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.100.0"
 description = "Event-driven backtesting: composable indicators and rules, realistic fills, margin, currencies and metrics."
 readme = "README.md"
 keywords = ["backtesting", "trading", "finance", "indicators", "quant"]
