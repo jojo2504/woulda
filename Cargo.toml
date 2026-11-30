@@ -7,8 +7,7 @@ description = "Event-driven backtesting: composable indicators and rules, realis
 readme = "README.md"
 keywords = ["backtesting", "trading", "finance", "indicators", "quant"]
 categories = ["finance", "simulation"]
-# TODO(owner): confirm the license and add the LICENSE-MIT / LICENSE-APACHE files.
-license = "MIT OR Apache-2.0"
+license = "MIT"
 repository = "https://github.com/jojo2504/woulda"
 
 [dependencies]
