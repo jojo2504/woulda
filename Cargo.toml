@@ -33,6 +33,18 @@ crypto = []
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
 criterion = "0.7"
 
+[[example]]
+name = "quickstart"
+required-features = ["yahoo"]
+
+[[example]]
+name = "futures"
+required-features = ["futures"]
+
+[[example]]
+name = "perpetual"
+required-features = ["crypto"]
+
 [[bench]]
 name = "engine"
 harness = false
