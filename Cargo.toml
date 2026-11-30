@@ -9,8 +9,7 @@ keywords = ["backtesting", "trading", "finance", "indicators", "quant"]
 categories = ["finance", "simulation"]
 # TODO(owner): confirm the license and add the LICENSE-MIT / LICENSE-APACHE files.
 license = "MIT OR Apache-2.0"
-# TODO(owner): set once the code is hosted.
-# repository = "https://github.com/<owner>/woulda"
+repository = "https://github.com/jojo2504/woulda"
 
 [dependencies]
 rayon = { version = "1", optional = true }
