@@ -15,8 +15,9 @@ use woulda::{
     },
     data::{Bar, BarData, Interval},
     indicator::{
-        Column, Indicator, Series, Source, adx::Adx, atr::Atr, bollinger::Bollinger, ema::Ema,
-        last_n, macd::Macd, obv::Obv, roc::Roc, rsi::Rsi, sma::Sma,
+        Column, Indicator, Series, Source, average::Ema, average::Sma, last_n, momentum::Macd,
+        momentum::Roc, momentum::Rsi, trend::Adx, volatility::Atr, volatility::Bollinger,
+        volume::Obv,
     },
     metrics::Metrics,
     result::Event,

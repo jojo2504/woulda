@@ -1,5 +1,16 @@
 //! Technical indicators, and rules that compare them.
 //!
+//! Indicators are grouped by what they measure:
+//!
+//! | Module | Indicators |
+//! |---|---|
+//! | [`average`] | SMA, EMA, WMA, HMA, DEMA, TEMA, KAMA, ALMA |
+//! | [`trend`] | ADX, Parabolic SAR, SuperTrend, Ichimoku, Aroon, Vortex, linear regression |
+//! | [`momentum`] | RSI, MACD, Stochastic, Stochastic RSI, ROC, CCI, Williams %R, TRIX, TSI, Ultimate, Awesome, Elder ray |
+//! | [`volatility`] | ATR, standard deviation, Bollinger, Keltner, Donchian |
+//! | [`volume`] | OBV, MFI, VWAP, A/D line, Chaikin money flow, Chaikin oscillator, force index, ease of movement |
+//! | [`price`] | pivot points, Heikin Ashi, ZigZag |
+//!
 //! An [`Indicator`] reads a bar series and returns its value at the last bar.
 //! Indicators are stateless: each call recomputes from `series`, so one
 //! indicator gives correct values for every ticker.
@@ -30,26 +41,13 @@
 //! [`history`](Indicator::history) once, into a [`Column`]; every bar then
 //! reads its value in O(1). Use a [`Column`] in your own rules the same way.
 
-pub mod adx;
-pub mod atr;
-pub mod bollinger;
-pub mod cci;
-pub mod donchian;
-pub mod ema;
-pub mod keltner;
-pub mod macd;
-pub mod mfi;
-pub mod obv;
-pub mod psar;
-pub mod roc;
-pub mod rsi;
+pub mod average;
+pub mod momentum;
+pub mod price;
 pub mod signal;
-pub mod sma;
-pub mod std_dev;
-pub mod stochastic;
-pub mod vwap;
-pub mod williams_r;
-pub mod wma;
+pub mod trend;
+pub mod volatility;
+pub mod volume;
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -299,7 +297,7 @@ pub trait Indicator {
     /// Values at the last `n` bars, oldest first.
     /// `None` unless all `n` values are defined.
     ///
-    /// Window indicators such as [`sma::Sma`] read their input through this.
+    /// Window indicators such as [`average::Sma`] read their input through this.
     /// The default calls [`value`](Indicator::value) `n` times.
     fn tail(&self, series: &[Bar], n: usize) -> Option<Vec<Self::Output>> {
         let start = series.len().checked_sub(n)?;
@@ -310,7 +308,7 @@ pub trait Indicator {
 
     /// Value at every bar: element `i` is the value over `series[..=i]`.
     ///
-    /// Running indicators such as [`ema::Ema`] read their input through this.
+    /// Running indicators such as [`average::Ema`] read their input through this.
     /// The default calls [`value`](Indicator::value) once per bar.
     fn history(&self, series: &Series<'_>) -> Vec<Option<Self::Output>> {
         (1..=series.len())
@@ -756,6 +754,18 @@ pub fn last_n(series: &[Bar], period: usize) -> Option<&[Bar]> {
     series.get(series.len().checked_sub(period)?..)
 }
 
+/// Linearly weighted mean: weights `1, 2, ..., n`, oldest first.
+/// `None` if empty or non-finite.
+pub fn weighted_mean(values: &[f64]) -> Option<f64> {
+    let n = values.len() as f64;
+    let sum: f64 = values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (i + 1) as f64 * v)
+        .sum();
+    finite(sum / (n * (n + 1.0) / 2.0))
+}
+
 /// Arithmetic mean. `None` if empty or non-finite.
 pub fn mean(values: &[f64]) -> Option<f64> {
     if values.is_empty() {
@@ -992,9 +1002,15 @@ mod tests {
     }
 
     use crate::indicator::{
-        adx::Adx, atr::Atr, bollinger::Bollinger, cci::Cci, donchian::Donchian, ema::Ema,
-        keltner::Keltner, macd::Macd, mfi::Mfi, obv::Obv, psar::Psar, roc::Roc, rsi::Rsi, sma::Sma,
-        std_dev::StdDev, stochastic::Stochastic, vwap::Vwap, williams_r::WilliamsR, wma::Wma,
+        average::{Alma, Dema, Ema, Hma, Kama, Sma, Tema, Wma},
+        momentum::{
+            AwesomeOscillator, Cci, ElderRay, Macd, Roc, Rsi, StochRsi, Stochastic, Trix, Tsi,
+            UltimateOscillator, WilliamsR,
+        },
+        price::{HeikinAshi, PivotPoints, ZigZag},
+        trend::{Adx, Aroon, Ichimoku, LinReg, Psar, Supertrend, Vortex},
+        volatility::{Atr, Bollinger, Donchian, Keltner, StdDev},
+        volume::{Adl, ChaikinOscillator, Cmf, EaseOfMovement, ForceIndex, Mfi, Obv, Vwap},
     };
 
     /// Mixed up/down bars with volume, enough for every default period.
@@ -1069,6 +1085,30 @@ mod tests {
         check_history(Vwap::new(5));
         check_history(WilliamsR::new(5));
         check_history(Donchian::new(5));
+        check_history(Hma::new(5));
+        check_history(Dema::new(5));
+        check_history(Tema::new(5).on(Obv));
+        check_history(Kama::new(5, 2, 10));
+        check_history(Alma::new(5, 0.85, 6.0));
+        check_history(Supertrend::new(5, 2.0));
+        check_history(Ichimoku::new(3, 5, 8, 4));
+        check_history(Aroon::new(5));
+        check_history(Vortex::new(5));
+        check_history(LinReg::new(5).on(Rsi::new(5)));
+        check_history(StochRsi::new(5, 5, 3, 3));
+        check_history(Trix::new(4));
+        check_history(Tsi::new(6, 3));
+        check_history(UltimateOscillator::new(3, 5, 8));
+        check_history(AwesomeOscillator::new(3, 8));
+        check_history(ElderRay::new(5));
+        check_history(Adl);
+        check_history_approx(Cmf::new(5));
+        check_history(ChaikinOscillator::new(3, 6));
+        check_history(ForceIndex::new(5));
+        check_history(EaseOfMovement::new(5, 10_000.0));
+        check_history(PivotPoints::new(3));
+        check_history(HeikinAshi);
+        check_history(ZigZag::new(0.02));
     }
 
     #[test]

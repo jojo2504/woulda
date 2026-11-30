@@ -1825,7 +1825,7 @@ mod tests {
     #[cfg(feature = "parallel")]
     #[test]
     fn parallel_matches_sequential() {
-        use crate::indicator::{Indicator, Source, ema::Ema, rsi::Rsi, sma::Sma};
+        use crate::indicator::{Indicator, Source, average::Ema, average::Sma, momentum::Rsi};
         let entry = Ema::new(5)
             .crosses_above(Sma::new(10))
             .and(Rsi::new(7).below(70.0))
@@ -1923,7 +1923,7 @@ mod tests {
     #[test]
     fn warmup_feeds_indicators_but_does_not_trade() {
         use crate::backtest::config::Warmup;
-        use crate::indicator::{Indicator, Source, sma::Sma};
+        use crate::indicator::{Indicator, Source, average::Sma};
         let calls = RefCell::new(Vec::new());
         let rule = Source::Close
             .above(Sma::new(3))
@@ -2305,7 +2305,7 @@ mod tests {
 
     #[test]
     fn shared_indicators_are_computed_once() {
-        use crate::indicator::{Memo, Series, cached_history, macd::Macd};
+        use crate::indicator::{Memo, Series, cached_history, momentum::Macd};
         let bars: Vec<Bar> = (0..60)
             .map(|d| flat(d, 10.0 + (d as f64 * 0.3).sin()))
             .collect();
@@ -2500,7 +2500,7 @@ mod tests {
     #[cfg(feature = "parallel")]
     #[test]
     fn sweep_matches_individual_runs() {
-        use crate::indicator::{Indicator, Source, sma::Sma};
+        use crate::indicator::{Indicator, Source, average::Sma};
         let build = |&p: &usize| {
             Source::Close
                 .above(Sma::new(p))
@@ -2632,7 +2632,7 @@ mod tests {
 
     #[test]
     fn of_is_computed_once_for_all_tickers() {
-        use crate::indicator::{Indicator, Market, Memo, Series, cached_history, sma::Sma};
+        use crate::indicator::{Indicator, Market, Memo, Series, average::Sma, cached_history};
         let bars = |p: f64| -> Vec<Bar> { (0..30).map(|d| flat(d, p + d as f64)).collect() };
         let names = ["A", "B", "SPY"];
         let data = vec![bars(1.0), bars(2.0), bars(400.0)];
@@ -2699,7 +2699,7 @@ mod tests {
 
     #[test]
     fn skipping_quiet_bars_changes_nothing() {
-        use crate::indicator::{Indicator, Source, ema::Ema, rsi::Rsi, sma::Sma};
+        use crate::indicator::{Indicator, Source, average::Ema, average::Sma, momentum::Rsi};
         let strategy = || {
             let entry = Source::Close
                 .above(Sma::new(20))

@@ -94,7 +94,10 @@ async fn yahoo_data_supports_backtest() {
     }
 
     assert_eq!(equity_curve.len(), quotes.len());
-    assert!((first - 10_000.0).abs() < 1e-6, "first equity should equal start cash");
+    assert!(
+        (first - 10_000.0).abs() < 1e-6,
+        "first equity should equal start cash"
+    );
     assert!(total_return.is_finite());
     assert!((0.0..1.0).contains(&max_drawdown));
 

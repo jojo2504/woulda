@@ -198,7 +198,7 @@ mod tests {
     #[test]
     fn cache_matches_direct_computation() {
         use super::*;
-        use crate::indicator::{ema::Ema, macd::Macd, rsi::Rsi, sma::Sma};
+        use crate::indicator::{average::Ema, average::Sma, momentum::Macd, momentum::Rsi};
         let series: Vec<Bar> = closes(
             &(0..80)
                 .map(|i| 100.0 + (i as f64 * 0.4).sin() * 8.0 + i as f64 * 0.05)
@@ -234,7 +234,7 @@ mod tests {
     #[test]
     fn shared_flags_do_not_mix_types() {
         use super::*;
-        use crate::indicator::{Memo, ema::Ema, sma::Sma};
+        use crate::indicator::{Memo, average::Ema, average::Sma};
         // A trend then a reversal: SMA and EMA lag differently.
         let prices: Vec<f64> = (0..80)
             .map(|i| if i < 40 { 100.0 + i as f64 } else { 180.0 - i as f64 } + (i as f64).sin())

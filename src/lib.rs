@@ -22,7 +22,7 @@
 //! ```ignore
 //! use woulda::backtest::{Config, Ctx, Engine, config::{DateRange, Fee, FeeKind, Warmup}};
 //! use woulda::data::Interval;
-//! use woulda::indicator::{Indicator, Source, rsi::Rsi, sma::Sma};
+//! use woulda::indicator::{Indicator, Source, momentum::Rsi, average::Sma};
 //! use woulda::metrics::Metrics;
 //!
 //! // Buy 10% of equity on an RSI dip in an uptrend, while SPY is not weak.

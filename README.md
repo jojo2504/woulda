@@ -4,8 +4,10 @@ A Rust backtesting library: what *would* a strategy have done on past data?
 
 - **Composable strategies.** Conditions (rules, which cannot trade) combine with `.and`, `.or`
   and `.not`; `rule.then(payable)` attaches an action that may open and close positions, and
-  `.also` chains actions. Conditions come from 19 indicators: SMA, EMA, WMA, RSI, MACD, Bollinger, ATR, ADX, Stochastic, CCI, OBV, MFI, VWAP,
-  PSAR, Keltner, Donchian and others. Indicators compare, combine (`.minus`, `.divided_by`),
+  `.also` chains actions. Conditions come from 43 indicators, grouped by module:
+  `average` (SMA, EMA, HMA, KAMA...), `trend` (ADX, SuperTrend, Ichimoku, Aroon...),
+  `momentum` (RSI, MACD, Stochastic RSI, TSI...), `volatility` (ATR, Bollinger, Keltner...),
+  `volume` (OBV, VWAP, Chaikin money flow...) and `price` (pivot points, Heikin Ashi, ZigZag). Indicators compare, combine (`.minus`, `.divided_by`),
   nest (`Sma::new(10).on(Rsi::default())`) and read other tickers (`Rsi::default().of("SPY")`).
 - **Realistic engine.** Orders fill on the next bar, never on the bar they were decided on.
   - Order types: market, limit, stop, stop-limit and trailing orders, plus brackets, time in
