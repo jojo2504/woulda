@@ -197,3 +197,82 @@ pub struct BacktestResult {
     /// Cash and positions at the end.
     pub portfolio: Portfolio,
 }
+
+impl BacktestResult {
+    /// Simple return of every step of the equity curve:
+    /// `returns()[i] = equity[i + 1] / equity[i] - 1`, the return earned
+    /// up to `equity_curve[i + 1].timestamp`.
+    ///
+    /// The vector has `equity_curve.len() - 1` entries (none for a curve of
+    /// fewer than two points), so results on the same data line up slot by
+    /// slot. A step from a non-positive equity has no defined return and is
+    /// `0.0`. Unlike [`Metrics`](crate::metrics::Metrics), which skips those
+    /// steps, nothing is dropped.
+    pub fn returns(&self) -> Vec<f64> {
+        self.equity_curve
+            .windows(2)
+            .map(|pair| {
+                let (prev, next) = (pair[0].equity, pair[1].equity);
+                let r = if prev > 0.0 { next / prev - 1.0 } else { 0.0 };
+                if r.is_finite() { r } else { 0.0 }
+            })
+            .collect()
+    }
+
+    /// Timestamps matching [`returns`](Self::returns): the slot at the end
+    /// of each step.
+    pub fn return_timestamps(&self) -> Vec<i64> {
+        self.equity_curve
+            .iter()
+            .skip(1)
+            .map(|p| p.timestamp)
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn curve(values: &[f64]) -> BacktestResult {
+        BacktestResult {
+            equity_curve: values
+                .iter()
+                .enumerate()
+                .map(|(i, &equity)| EquityPoint {
+                    timestamp: i as i64 * 86_400,
+                    equity,
+                    cash: equity,
+                    gross_exposure: 0.0,
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn returns_are_one_per_step() {
+        let r = curve(&[100.0, 110.0, 99.0]);
+        let returns = r.returns();
+        assert_eq!(returns.len(), 2);
+        assert!((returns[0] - 0.1).abs() < 1e-12);
+        assert!((returns[1] + 0.1).abs() < 1e-12);
+        assert_eq!(r.return_timestamps(), vec![86_400, 172_800]);
+    }
+
+    #[test]
+    fn short_curves_have_no_returns() {
+        assert!(curve(&[]).returns().is_empty());
+        assert!(curve(&[100.0]).returns().is_empty());
+        assert!(curve(&[100.0]).return_timestamps().is_empty());
+    }
+
+    #[test]
+    fn steps_from_non_positive_equity_are_zero() {
+        let returns = curve(&[100.0, 0.0, 50.0, -10.0, 20.0]).returns();
+        assert_eq!(returns.len(), 4);
+        assert!((returns[0] + 1.0).abs() < 1e-12);
+        assert_eq!(returns[1], 0.0);
+        assert_eq!(returns[3], 0.0);
+    }
+}
