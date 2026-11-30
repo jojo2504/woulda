@@ -1659,6 +1659,16 @@ impl Run<'_> {
                 .flatten()
                 .all(|kind| Order { kind, ..order }.is_valid())
         });
+        if self.entry_over_limit(k) {
+            self.result.unfilled.push(Unfilled {
+                order_id: id,
+                order,
+                filled: 0.0,
+                timestamp: t,
+                reason: UnfilledReason::MaxPositions,
+            });
+            return;
+        }
         let tradable = !self.config.reference.get(k).copied().unwrap_or(true);
         // No reference price: unknown ticker, or a ticker with no bar yet.
         let reference = self.last(k).map(|b| b.close());
@@ -1675,6 +1685,29 @@ impl Run<'_> {
                 reason: UnfilledReason::Invalid,
             }),
         }
+    }
+
+    /// Whether an order on ticker `k` would open a position beyond
+    /// [`Config::with_max_positions`]: `k` is flat with nothing waiting, and
+    /// open positions plus other flat tickers with waiting orders already
+    /// reach the cap.
+    fn entry_over_limit(&self, k: usize) -> bool {
+        let Some(max) = self.config.max_positions else {
+            return false;
+        };
+        let held = |j: usize| self.portfolio.position(TickerId(j)).quantity().abs() > DUST;
+        if held(k) || self.book.iter().any(|p| p.order.ticker.0 == k) {
+            return false;
+        }
+        let mut waiting: Vec<usize> = self
+            .book
+            .iter()
+            .map(|p| p.order.ticker.0)
+            .filter(|&j| !held(j))
+            .collect();
+        waiting.sort_unstable();
+        waiting.dedup();
+        self.portfolio.open_positions() + waiting.len() >= max
     }
 
     /// Applies the rules' actions, in order.
@@ -2784,6 +2817,35 @@ mod tests {
         data.clear_cache();
         assert_eq!(data.cached(), 0);
         assert_eq!(data.sweep(&periods, strategy), first);
+    }
+
+    #[test]
+    fn max_positions_limits_same_bar_entries() {
+        use crate::backtest::order::UnfilledReason;
+        let names: Vec<Ticker> = vec!["A", "B", "C"];
+        let data: Vec<(&str, Vec<Bar>)> = names
+            .iter()
+            .map(|&n| (n, (0..5).map(|d| flat(d, 10.0)).collect()))
+            .collect();
+        // Every ticker tries to enter on every bar while flat.
+        let rule = FnPay(|ctx: &mut Ctx| {
+            if ctx.portfolio().position(ctx.ticker()).quantity() == 0.0
+                && ctx.pending_orders().next().is_none()
+            {
+                ctx.buy(1.0);
+            }
+            pass()
+        });
+        let cfg = config(names).with_max_positions(2);
+        let r = engine(cfg, rule, data).run().unwrap();
+        assert_eq!(r.portfolio.open_positions(), 2);
+        assert!(r.trades.iter().all(|t| t.ticker.index() < 2));
+        assert!(
+            r.unfilled
+                .iter()
+                .all(|u| u.reason == UnfilledReason::MaxPositions && u.order.ticker.index() == 2)
+        );
+        assert!(!r.unfilled.is_empty());
     }
 
     #[test]

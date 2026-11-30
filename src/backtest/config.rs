@@ -293,6 +293,9 @@ pub struct Config {
     /// Current time for dropping unfinished bars. `None` reads the clock.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) now: Option<i64>,
+    /// Most positions open at once, over all tickers.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) max_positions: Option<usize>,
 }
 
 impl Config {
@@ -331,6 +334,7 @@ impl Config {
             fractional: false,
             fit_to_cash: false,
             now: None,
+            max_positions: None,
         }
     }
 
@@ -612,6 +616,22 @@ impl Config {
     /// position sells the position. Off by default.
     pub fn with_fit_to_cash(mut self, fit: bool) -> Self {
         self.fit_to_cash = fit;
+        self
+    }
+
+    /// Caps the number of positions open at once, over all tickers. An
+    /// order on a flat ticker with no order waiting is an entry; entries
+    /// beyond the cap (counting open positions and tickers with a waiting
+    /// entry, in the order the orders are placed) leave as
+    /// [`UnfilledReason::MaxPositions`](crate::backtest::order::UnfilledReason::MaxPositions).
+    /// Orders on tickers already held or waiting are never limited.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `n` is 0.
+    pub fn with_max_positions(mut self, n: usize) -> Self {
+        assert!(n > 0, "max_positions must be > 0");
+        self.max_positions = Some(n);
         self
     }
 

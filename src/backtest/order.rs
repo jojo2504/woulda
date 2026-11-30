@@ -292,4 +292,7 @@ pub enum UnfilledReason {
     MarginCall,
     /// Its ticker was delisted.
     Delisted,
+    /// An entry beyond [`Config::with_max_positions`](crate::backtest::Config::with_max_positions).
+    /// Never entered the book.
+    MaxPositions,
 }
