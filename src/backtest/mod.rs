@@ -12,4 +12,4 @@ pub mod order;
 pub use config::Config;
 pub use ctx::KNOWN_AT_TOLERANCE;
 pub use ctx::{Ctx, View};
-pub use engine::Engine;
+pub use engine::{Engine, PreparedData};

@@ -189,6 +189,26 @@ pub struct Memo(Mutex<HashMap<MemoKey, Arc<dyn Any + Send + Sync>>>);
 /// Indicator type name and [`Indicator::key`].
 type MemoKey = (&'static str, String);
 
+impl Memo {
+    /// Number of cached values.
+    pub fn len(&self) -> usize {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).len()
+    }
+
+    /// Whether nothing is cached.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Drops every cached value.
+    pub fn clear(&mut self) {
+        self.0
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+}
+
 impl fmt::Debug for Memo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let entries = self.0.lock().unwrap_or_else(PoisonError::into_inner).len();

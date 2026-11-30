@@ -30,6 +30,7 @@
 //! Before the first slot, [`Payable::prepare`] runs once per ticker with all of
 //! its bars, so indicators are computed once per run, not once per bar.
 
+use std::fmt;
 use std::ops::ControlFlow;
 
 use time::OffsetDateTime;
@@ -357,32 +358,28 @@ impl<R: Payable> Engine<R> {
         Q::State: Send,
         F: Fn(&P, Config) -> (Config, Q) + Sync,
     {
-        use rayon::prelude::*;
+        match self.prepare() {
+            Ok(data) => data.sweep_with(params, build),
+            Err(e) => params.iter().map(|_| Err(e.clone())).collect(),
+        }
+    }
 
-        let prepared = match self.inputs.prepare_data(true) {
-            Ok(prepared) => prepared,
-            Err(e) => return params.iter().map(|_| Err(e.clone())).collect(),
-        };
-        let inputs = &self.inputs;
+    /// Validates the data once and returns it with an indicator cache, to
+    /// run many sweeps on without validating again or recomputing shared
+    /// indicators. See [`PreparedData`].
+    ///
+    /// # Errors
+    ///
+    /// A [`SetupError`] if the config or the data is unusable.
+    pub fn prepare(&self) -> Result<PreparedData, SetupError> {
+        let prepared = self.inputs.prepare_data(cfg!(feature = "parallel"))?;
         let memos = memos(prepared.data.len());
-        let market = Market::new(&inputs.config.ticker, &prepared.data).with_memos(&memos);
-        params
-            .par_iter()
-            .map(|param| {
-                let (config, rule) = build(param, inputs.config.clone());
-                if !inputs.config.same_data(&config) {
-                    return Err(SetupError::SweepChangesData);
-                }
-                check_rule(&config, &rule)?;
-                // Parallel inside each variant too: with fewer variants than
-                // cores, a sequential prepare would bound the whole sweep.
-                let states = (0..prepared.data.len())
-                    .into_par_iter()
-                    .map(|k| prepared_state(&rule, market, k))
-                    .collect();
-                Ok(simulate(&config, &rule, &prepared, &inputs.funding, states))
-            })
-            .collect()
+        Ok(PreparedData {
+            config: self.inputs.config.clone(),
+            funding: self.inputs.funding.clone(),
+            prepared,
+            memos,
+        })
     }
 
     fn index(&self, ticker: &str) -> Result<usize, SetupError> {
@@ -392,6 +389,123 @@ impl<R: Payable> Engine<R> {
             .iter()
             .position(|&t| t == ticker)
             .ok_or_else(|| SetupError::UnknownTicker(ticker.to_owned()))
+    }
+}
+
+/// Validated data of an engine, with an indicator cache, ready for many
+/// runs and sweeps (from [`Engine::prepare`]).
+///
+/// Every run and sweep on it shares the cache: an indicator computed for
+/// one sweep is reused by the next one, as long as its
+/// [`key`](crate::indicator::Indicator::key) matches. The cache only
+/// grows; call [`clear_cache`](Self::clear_cache) between unrelated
+/// batches to bound memory (one `Option<f64>` per bar, ticker and
+/// distinct indicator).
+pub struct PreparedData {
+    config: Config,
+    funding: Vec<Vec<(i64, f64)>>,
+    prepared: Prepared,
+    memos: Vec<Memo>,
+}
+
+impl fmt::Debug for PreparedData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedData")
+            .field("tickers", &self.config.ticker)
+            .field("slots", &self.prepared.timeline.len())
+            .field("cached", &self.cached())
+            .finish()
+    }
+}
+
+impl PreparedData {
+    /// Settings the data was prepared for.
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// Number of cached indicator histories, over all tickers.
+    pub fn cached(&self) -> usize {
+        self.memos.iter().map(Memo::len).sum()
+    }
+
+    /// Empties the indicator cache.
+    pub fn clear_cache(&mut self) {
+        self.memos.iter_mut().for_each(Memo::clear);
+    }
+
+    /// Runs `rule` on this data, as [`Engine::run`] does.
+    ///
+    /// # Errors
+    ///
+    /// A [`SetupError`] if the config is unusable or the rule reads a
+    /// ticker the config does not list.
+    pub fn run<Q: Payable>(&self, rule: &Q) -> Result<BacktestResult, SetupError> {
+        check_rule(&self.config, rule)?;
+        let market = Market::new(&self.config.ticker, &self.prepared.data).with_memos(&self.memos);
+        let states = (0..self.prepared.data.len())
+            .map(|k| prepared_state(rule, market, k))
+            .collect();
+        Ok(simulate(
+            &self.config,
+            rule,
+            &self.prepared,
+            &self.funding,
+            states,
+        ))
+    }
+
+    /// [`Engine::sweep`] on this data.
+    #[cfg(feature = "parallel")]
+    pub fn sweep<P, Q, F>(&self, params: &[P], build: F) -> Vec<Result<BacktestResult, SetupError>>
+    where
+        P: Sync,
+        Q: Payable + Sync,
+        Q::State: Send,
+        F: Fn(&P) -> Q + Sync,
+    {
+        self.sweep_with(params, |p, config| (config, build(p)))
+    }
+
+    /// [`Engine::sweep_with`] on this data.
+    #[cfg(feature = "parallel")]
+    pub fn sweep_with<P, Q, F>(
+        &self,
+        params: &[P],
+        build: F,
+    ) -> Vec<Result<BacktestResult, SetupError>>
+    where
+        P: Sync,
+        Q: Payable + Sync,
+        Q::State: Send,
+        F: Fn(&P, Config) -> (Config, Q) + Sync,
+    {
+        use rayon::prelude::*;
+
+        let market = Market::new(&self.config.ticker, &self.prepared.data).with_memos(&self.memos);
+        params
+            .par_iter()
+            .map(|param| {
+                let (config, rule) = build(param, self.config.clone());
+                if !self.config.same_data(&config) {
+                    return Err(SetupError::SweepChangesData);
+                }
+                check_rule(&config, &rule)?;
+                // Parallel inside each variant too: with fewer variants than
+                // cores, a sequential prepare would bound the whole sweep.
+                let states = (0..self.prepared.data.len())
+                    .into_par_iter()
+                    .map(|k| prepared_state(&rule, market, k))
+                    .collect();
+                Ok(simulate(
+                    &config,
+                    &rule,
+                    &self.prepared,
+                    &self.funding,
+                    states,
+                ))
+            })
+            .collect()
     }
 }
 
@@ -2636,6 +2750,40 @@ mod tests {
         // Day 6 sees the 6 earlier bars plus itself; days 8-9 are never loaded.
         assert_eq!(*calls.borrow(), vec![(6, 7), (7, 8)]);
         assert_eq!(r.equity_curve.len(), 2);
+    }
+
+    // --- Prepared data -------------------------------------------------------
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn prepared_data_matches_engine_and_reuses_indicators() {
+        use crate::indicator::{Indicator, Source, average::Sma};
+        let strategy = |&p: &usize| {
+            Source::Close
+                .above(Sma::new(p))
+                .then(FnPay(|ctx: &mut Ctx| {
+                    ctx.target_percent(0.5);
+                    pass()
+                }))
+        };
+        let bars: Vec<Bar> = (0..60)
+            .map(|d| flat(d, 10.0 + (d as f64 / 5.0).sin()))
+            .collect();
+        let e = engine(config(vec!["A"]), strategy(&5), vec![("A", bars)]);
+        let periods = [3, 5, 8];
+        let mut data = e.prepare().unwrap();
+        assert_eq!(data.cached(), 0);
+        let first = data.sweep(&periods, strategy);
+        assert_eq!(first, e.sweep(&periods, strategy));
+        assert_eq!(data.run(&strategy(&5)), e.run());
+        let cached = data.cached();
+        assert!(cached >= periods.len(), "{cached} cached");
+        // A second sweep over the same indicators adds nothing to the cache.
+        assert_eq!(data.sweep(&periods, strategy), first);
+        assert_eq!(data.cached(), cached);
+        data.clear_cache();
+        assert_eq!(data.cached(), 0);
+        assert_eq!(data.sweep(&periods, strategy), first);
     }
 
     #[test]

@@ -40,7 +40,7 @@ pub use crate::backtest::order::{
     Bracket, Fill, Modify, OpenOrder, Order, OrderId, OrderKind, Side, TimeInForce, Trail,
     Unfilled, UnfilledReason,
 };
-pub use crate::backtest::{Config, Ctx, Engine, View, errors::SetupError};
+pub use crate::backtest::{Config, Ctx, Engine, PreparedData, View, errors::SetupError};
 pub use crate::data::{Bar, BarData, CorporateAction, CorporateActionKind, Interval};
 pub use crate::indicator::{
     Bands, Column, Indicator, Series, Source, average::*, momentum::*, price::*, trend::*,
