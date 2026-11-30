@@ -760,10 +760,10 @@ impl Run<'_> {
             return;
         }
         let side = if held > 0.0 { Side::Sell } else { Side::Buy };
-        let slippage = if slip { self.config.slippage } else { 0.0 };
-        let price = match side {
-            Side::Buy => raw * (1.0 + slippage),
-            Side::Sell => raw * (1.0 - slippage),
+        let price = if slip {
+            self.config.slipped(k, side, raw)
+        } else {
+            raw
         };
         let fx = self
             .fx(k, true)
@@ -1191,10 +1191,10 @@ impl Run<'_> {
         let k = order.ticker.0;
         let c = self.config;
         let fx = self.fx(k, true).ok_or(UnfilledReason::NoFxRate)?;
-        let slippage = if slip { c.slippage } else { 0.0 };
-        let price = match order.side {
-            Side::Buy => raw * (1.0 + slippage),
-            Side::Sell => raw * (1.0 - slippage),
+        let price = if slip {
+            c.slipped(k, order.side, raw)
+        } else {
+            raw
         };
         let (quantity, short) = match self.allowed(order, quantity, price, fx) {
             Ok(()) => (quantity, None),
@@ -1588,6 +1588,40 @@ mod tests {
         assert!((f.price - 10.1).abs() < 1e-9);
         assert!((f.fee - 0.101).abs() < 1e-9);
         assert!((r.portfolio.cash() - (1_000.0 - 101.0 - 0.101)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn slippage_in_pips() {
+        let rule = FnPay(|ctx: &mut Ctx| {
+            match ctx.series().len() {
+                1 => {
+                    ctx.buy(10.0);
+                }
+                2 => {
+                    ctx.sell(10.0);
+                }
+                _ => {}
+            }
+            pass()
+        });
+        let cfg = config(vec!["A"])
+            .with_slippage(0.01)
+            .with_slippage_pips(3.0)
+            .with_pip_size("A", 0.05);
+        let bars = vec![flat(0, 10.0), flat(1, 10.0), flat(2, 10.0)];
+        let r = engine(cfg, rule, vec![("A", bars)]).run().unwrap();
+        // Buy: 10 * 1.01 + 3 * 0.05. Sell: 10 * 0.99 - 0.15.
+        assert!((r.fills[0].price - 10.25).abs() < 1e-9);
+        assert!((r.fills[1].price - 9.75).abs() < 1e-9);
+    }
+
+    #[test]
+    fn pip_slippage_never_sells_below_one_pip() {
+        let cfg = config(vec!["A"])
+            .with_slippage_pips(100.0)
+            .with_pip_size("A", 0.01);
+        assert!((cfg.slipped(0, Side::Sell, 0.5) - 0.01).abs() < 1e-12);
+        assert!((cfg.slipped(0, Side::Buy, 0.5) - 1.5).abs() < 1e-12);
     }
 
     #[test]

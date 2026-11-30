@@ -26,9 +26,8 @@
 //! - Commission 0.1% of the notional; initial capital 1,000,000 (Pine default).
 //! - `time >= start_date`: the date range starts on 2025-01-01.
 //! - No dividends: Pine strategies do not receive them.
+//! - `slippage=3`: 3 ticks of 0.01 (AAPL's tick), worse for each fill.
 //!
-//! Not reproduced: `slippage=3` is 3 ticks (an absolute amount), while the
-//! engine's slippage is a fraction of the price, so slippage is 0 here.
 //! The chart line/label are drawing only.
 
 #![cfg(feature = "yahoo")]
@@ -50,6 +49,9 @@ use woulda::{
 const TICKER: &str = "AAPL";
 const COMMISSION: f64 = 0.001;
 const CASH: f64 = 1_000_000.0;
+/// Pine's `slippage=3`, in ticks of `TICK`.
+const SLIPPAGE_TICKS: f64 = 3.0;
+const TICK: f64 = 0.01;
 
 /// The strategy: long 1 after a green candle, short 1 after a red one.
 #[derive(Debug, Clone, Copy)]
@@ -98,7 +100,12 @@ fn pine_reference(bars: &[Bar]) -> Vec<Expected> {
                 -quantity
             };
             let slot = Interval::D1.slot(next.timestamp());
-            fills.push((slot, side, quantity, next.open()));
+            let slip = SLIPPAGE_TICKS * TICK;
+            let price = match side {
+                Side::Buy => next.open() + slip,
+                Side::Sell => next.open() - slip,
+            };
+            fills.push((slot, side, quantity, price));
         }
     }
     fills
@@ -122,6 +129,8 @@ async fn maxou_matches_pine() {
     )
     .with_data_policy(DataPolicy::Lenient) // drop Yahoo's live or odd bars
     .with_cash(CASH)
+    .with_slippage_pips(SLIPPAGE_TICKS)
+    .with_pip_size(TICKER, TICK)
     .with_margin(Margin::reg_t()); // shorts need a margin account
 
     let mut engine = Engine::new(config, Maxou);
@@ -137,7 +146,8 @@ async fn maxou_matches_pine() {
     assert_eq!(kept.len(), result.equity_curve.len());
     assert!(kept.len() > 200, "too few bars: {}", kept.len());
 
-    // Same fills as Pine: same bar, side, quantity, and the next open.
+    // Same fills as Pine: same bar, side, quantity, and the next open
+    // with slippage.
     let expected = pine_reference(&kept);
     assert!(!expected.is_empty());
     assert_eq!(result.fills.len(), expected.len());
@@ -145,7 +155,11 @@ async fn maxou_matches_pine() {
         assert_eq!(f.timestamp, slot, "fill on the next bar");
         assert_eq!(f.side, side);
         assert_eq!(f.quantity, quantity);
-        assert_eq!(f.price, price, "market fill at the open, no slippage");
+        assert!(
+            (f.price - price).abs() < 1e-9,
+            "next open, 3 ticks worse: {} != {price}",
+            f.price
+        );
         assert!((f.fee - price * quantity * COMMISSION).abs() < 1e-9);
     }
     assert!(result.unfilled.is_empty(), "{:#?}", result.unfilled);

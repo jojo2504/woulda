@@ -2,6 +2,7 @@
 
 use time::OffsetDateTime;
 
+use crate::backtest::order::Side;
 use crate::data::Interval;
 
 /// Ticker symbol, e.g. `"AAPL"`.
@@ -146,6 +147,9 @@ impl Fee {
     }
 }
 
+/// Default pip size: one cent, the tick of most stocks.
+pub const DEFAULT_PIP_SIZE: f64 = 0.01;
+
 /// Default starting cash.
 pub const DEFAULT_CASH: f64 = 10_000.0;
 
@@ -241,6 +245,10 @@ pub struct Config {
     pub(crate) interval: Interval,
     pub(crate) initial_cash: f64,
     pub(crate) slippage: f64,
+    /// Slippage in pips, on top of `slippage`.
+    pub(crate) slippage_pips: f64,
+    /// Price of one pip for each ticker.
+    pub(crate) pip_size: Vec<f64>,
     pub(crate) margin: Option<Margin>,
     pub(crate) volume_limit: Option<f64>,
     pub(crate) warmup: Warmup,
@@ -275,6 +283,8 @@ impl Config {
             interval,
             initial_cash: DEFAULT_CASH,
             slippage: 0.0,
+            slippage_pips: 0.0,
+            pip_size: vec![DEFAULT_PIP_SIZE; n],
             margin: None,
             volume_limit: None,
             warmup: Warmup::None,
@@ -310,6 +320,55 @@ impl Config {
         assert!((0.0..1.0).contains(&slippage), "slippage must be in [0, 1)");
         self.slippage = slippage;
         self
+    }
+
+    /// Sets the slippage as a number of pips: buys fill `pips * pip size`
+    /// higher and sells that much lower, like TradingView's `slippage`
+    /// (in ticks). The pip size is set per ticker with
+    /// [`with_pip_size`](Self::with_pip_size), [`DEFAULT_PIP_SIZE`] otherwise.
+    /// It adds to [`with_slippage`](Self::with_slippage) and applies to the
+    /// same fills. A sell never fills below one pip (or below its price
+    /// before slippage, when that is under one pip).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `pips` is negative or not finite.
+    pub fn with_slippage_pips(mut self, pips: f64) -> Self {
+        assert!(
+            pips.is_finite() && pips >= 0.0,
+            "slippage pips must be finite and >= 0"
+        );
+        self.slippage_pips = pips;
+        self
+    }
+
+    /// Sets the price of one pip (or tick) for `ticker`, used by
+    /// [`with_slippage_pips`](Self::with_slippage_pips): `0.0001` for most
+    /// currency pairs, `0.25` for an E-mini future.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `ticker` is not in the config, or `size` is not positive
+    /// and finite.
+    pub fn with_pip_size(mut self, ticker: &str, size: f64) -> Self {
+        assert!(
+            size.is_finite() && size > 0.0,
+            "pip size must be finite and > 0"
+        );
+        let i = self.index(ticker).expect("with_pip_size: unknown ticker");
+        self.pip_size[i] = size;
+        self
+    }
+
+    /// Fill price of ticker `k` after slippage, from the price `raw` the
+    /// fill model chose.
+    pub(crate) fn slipped(&self, k: usize, side: Side, raw: f64) -> f64 {
+        let pip = self.pip_size.get(k).copied().unwrap_or(DEFAULT_PIP_SIZE);
+        let amount = self.slippage_pips * pip;
+        match side {
+            Side::Buy => raw * (1.0 + self.slippage) + amount,
+            Side::Sell => (raw * (1.0 - self.slippage) - amount).max(pip.min(raw)),
+        }
     }
 
     /// Adds data-only tickers, e.g. an index for
@@ -523,6 +582,7 @@ impl Config {
             self.reference.push(true);
             self.currency.push(self.base_currency);
             self.session_offset.push(0);
+            self.pip_size.push(DEFAULT_PIP_SIZE);
         }
     }
 }

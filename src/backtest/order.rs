@@ -18,7 +18,8 @@
 //! | `Limit` | `low <= price` | `high >= price` | `open` if it is better, else `price` |
 //! | `Stop` | `high >= trigger` | `low <= trigger` | `open` if past the trigger, else `trigger` |
 //!
-//! Slippage (see [`Config::with_slippage`](crate::backtest::Config::with_slippage))
+//! Slippage (see [`Config::with_slippage`](crate::backtest::Config::with_slippage)
+//! and [`Config::with_slippage_pips`](crate::backtest::Config::with_slippage_pips))
 //! applies to market and stop fills. When several orders fill on the same
 //! slot, sells run before buys, so a sale frees cash for a buy. Within each
 //! side, orders run in submission order.
