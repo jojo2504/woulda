@@ -2,6 +2,7 @@
 
 use time::OffsetDateTime;
 
+use crate::backtest::instrument::Instrument;
 use crate::backtest::order::Side;
 use crate::data::Interval;
 
@@ -120,6 +121,8 @@ pub enum FeeKind {
         /// Fraction of the notional for trades above `limit`.
         fee_after_limit: f64,
     },
+    /// Fee per unit traded (share or contract), like futures commissions.
+    PerUnit(f64),
 }
 
 /// Trading fees.
@@ -127,10 +130,11 @@ pub enum FeeKind {
 pub struct Fee(pub FeeKind);
 
 impl Fee {
-    /// Fee for one trade of the given notional.
-    pub fn on(&self, notional: f64) -> f64 {
+    /// Fee for one trade of `quantity` units and the given notional.
+    pub fn on(&self, notional: f64, quantity: f64) -> f64 {
         match self.0 {
             FeeKind::Constant(fee) => fee,
+            FeeKind::PerUnit(fee) => fee * quantity,
             FeeKind::Percentage(rate) => notional * rate,
             FeeKind::FlatThenPercentage {
                 limit,
@@ -222,6 +226,17 @@ impl Margin {
     }
 }
 
+/// What happens when margin runs out. See
+/// [`Config::with_liquidation_penalty`] and [`Config::with_partial_liquidation`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Liquidation {
+    /// Fraction of the closed notional charged on top of the fee.
+    pub penalty: f64,
+    /// Close the largest losers first, only as much as needed, instead of
+    /// every position.
+    pub partial: bool,
+}
+
 /// Backtest settings.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -250,6 +265,11 @@ pub struct Config {
     /// Price of one pip for each ticker.
     pub(crate) pip_size: Vec<f64>,
     pub(crate) margin: Option<Margin>,
+    /// Kind of each ticker.
+    pub(crate) instrument: Vec<Instrument>,
+    pub(crate) liquidation: Liquidation,
+    /// Finer bars that resolve what happened inside a bar.
+    pub(crate) intrabar: Option<Interval>,
     pub(crate) volume_limit: Option<f64>,
     pub(crate) warmup: Warmup,
     pub(crate) data_policy: DataPolicy,
@@ -286,6 +306,9 @@ impl Config {
             slippage_pips: 0.0,
             pip_size: vec![DEFAULT_PIP_SIZE; n],
             margin: None,
+            instrument: vec![Instrument::Spot; n],
+            liquidation: Liquidation::default(),
+            intrabar: None,
             volume_limit: None,
             warmup: Warmup::None,
             data_policy: DataPolicy::Strict,
@@ -470,6 +493,65 @@ impl Config {
         self
     }
 
+    /// Sets what `ticker` is: shares (the default), a future (feature
+    /// `futures`) or a perpetual swap (feature `crypto`). See
+    /// [`instrument`](crate::backtest::instrument).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `ticker` is not in the config.
+    pub fn with_instrument(mut self, ticker: &str, instrument: Instrument) -> Self {
+        let i = self.index(ticker).expect("with_instrument: unknown ticker");
+        self.instrument[i] = instrument;
+        self
+    }
+
+    /// Charges `penalty` (a fraction of the closed notional) on every
+    /// liquidation fill, on top of the fee, like a broker's or exchange's
+    /// liquidation fee. Default 0.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `penalty` is not in `[0, 1)`.
+    pub fn with_liquidation_penalty(mut self, penalty: f64) -> Self {
+        assert!(
+            (0.0..1.0).contains(&penalty),
+            "liquidation penalty must be in [0, 1)"
+        );
+        self.liquidation.penalty = penalty;
+        self
+    }
+
+    /// On a margin call, closes the positions with the largest losses
+    /// first, and only as much as needed for the rest to stay above
+    /// maintenance through the bar's worst prices, instead of closing
+    /// everything. Off by default.
+    pub fn with_partial_liquidation(mut self, partial: bool) -> Self {
+        self.liquidation.partial = partial;
+        self
+    }
+
+    /// Uses bars of the finer `interval` to resolve margin calls inside a
+    /// bar: instead of assuming every price went straight to its worst,
+    /// the engine walks the finer bars in time order. Add them with
+    /// [`Engine::add_intrabar_data`](crate::backtest::Engine::add_intrabar_data),
+    /// or let [`Engine::fetch_data`](crate::backtest::Engine::fetch_data)
+    /// try (Yahoo keeps 1-hour bars for about 2 years and minute bars for
+    /// days). A bar whose finer bars are missing, or do not reach its high
+    /// or low, falls back to the worst case.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `interval` is not shorter than the backtest interval.
+    pub fn with_intrabar(mut self, interval: Interval) -> Self {
+        assert!(
+            interval.seconds() < self.interval.seconds(),
+            "intrabar interval must be shorter than the backtest interval"
+        );
+        self.intrabar = Some(interval);
+        self
+    }
+
     /// Caps each fill at `fraction` of the bar's volume. Orders bigger than
     /// that fill over several bars (see [`TimeInForce`](crate::backtest::order::TimeInForce)).
     ///
@@ -525,8 +607,8 @@ impl Config {
 
     /// Whether `other` loads and prepares the same data as `self`: same
     /// tickers, references, currencies, exchange rates, session offsets,
-    /// date range, interval, warm-up and data policy. Costs, margin and
-    /// sizing may differ.
+    /// date range, interval, warm-up, data policy and intrabar interval.
+    /// Costs, margin, instruments and sizing may differ.
     pub fn same_data(&self, other: &Config) -> bool {
         self.ticker == other.ticker
             && self.reference == other.reference
@@ -538,6 +620,7 @@ impl Config {
             && self.interval == other.interval
             && self.warmup == other.warmup
             && self.data_policy == other.data_policy
+            && self.intrabar == other.intrabar
             && self.now == other.now
     }
 
@@ -583,6 +666,7 @@ impl Config {
             self.currency.push(self.base_currency);
             self.session_offset.push(0);
             self.pip_size.push(DEFAULT_PIP_SIZE);
+            self.instrument.push(Instrument::Spot);
         }
     }
 }

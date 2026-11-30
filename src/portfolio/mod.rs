@@ -7,6 +7,10 @@ use crate::backtest::order::Side;
 pub(crate) const DUST: f64 = 1e-9;
 
 /// Holding in one ticker. Quantity is negative for a short position.
+///
+/// For a derivative (future, perpetual), the notional is never paid:
+/// [`market_value`](Self::market_value) is the unrealized P&L plus any
+/// isolated margin.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Position {
     quantity: f64,
@@ -14,6 +18,9 @@ pub struct Position {
     last_price: Option<f64>,
     last_update: Option<i64>,
     fx: f64,
+    multiplier: f64,
+    derivative: bool,
+    isolated: f64,
 }
 
 /// Returned for an unknown ticker.
@@ -23,7 +30,40 @@ const FLAT: Position = Position {
     last_price: None,
     last_update: None,
     fx: 1.0,
+    multiplier: 1.0,
+    derivative: false,
+    isolated: 0.0,
 };
+
+/// How a ticker's fills move cash: see [`Instrument`](crate::backtest::instrument::Instrument).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Terms {
+    /// Units of the underlying per unit of quantity.
+    pub multiplier: f64,
+    /// Cash moves by realized P&L only.
+    pub derivative: bool,
+    /// Margin posted per unit of notional opened, for isolated positions.
+    pub isolated_rate: Option<f64>,
+}
+
+#[cfg(test)]
+impl Terms {
+    /// Shares.
+    pub const SPOT: Terms = Terms {
+        multiplier: 1.0,
+        derivative: false,
+        isolated_rate: None,
+    };
+}
+
+/// Cash effects of a fill on a derivative position, base currency.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct FillEffect {
+    /// Realized P&L of the closed part, fees excluded.
+    pub realized: f64,
+    /// Isolated margin returned to cash by the closed part.
+    pub released: f64,
+}
 
 impl Position {
     /// Shares held: positive long, negative short, 0 flat.
@@ -60,18 +100,128 @@ impl Position {
         self.fx
     }
 
-    /// `quantity * last_price * fx` in the base currency: negative for a
-    /// short (it is owed).
-    pub fn market_value(&self) -> f64 {
+    /// Units of the underlying per unit of quantity: 1 for shares, the
+    /// contract multiplier for futures.
+    pub fn multiplier(&self) -> f64 {
+        self.multiplier
+    }
+
+    /// Whether this is a derivative (future, perpetual) position.
+    pub fn is_derivative(&self) -> bool {
+        self.derivative
+    }
+
+    /// Margin posted to this position alone (isolated margin), base
+    /// currency. 0 for cross-margined positions and shares.
+    pub fn isolated_margin(&self) -> f64 {
+        self.isolated
+    }
+
+    /// `quantity * last_price * multiplier * fx` in the base currency:
+    /// negative for a short.
+    pub fn notional(&self) -> f64 {
         if self.quantity == 0.0 {
             return 0.0;
         }
-        self.quantity * self.last_price.unwrap_or(self.avg_price) * self.fx
+        self.quantity * self.last_price.unwrap_or(self.avg_price) * self.multiplier * self.fx
     }
 
-    /// `|market_value|`.
+    /// Profit of the open position at its last price, base currency, fees
+    /// excluded.
+    pub fn unrealized(&self) -> f64 {
+        if self.quantity == 0.0 {
+            return 0.0;
+        }
+        let last = self.last_price.unwrap_or(self.avg_price);
+        self.quantity * (last - self.avg_price) * self.multiplier * self.fx
+    }
+
+    /// What the position adds to the equity, base currency. For shares,
+    /// [`notional`](Self::notional) (negative for a short: it is owed).
+    /// For derivatives, [`unrealized`](Self::unrealized) plus the isolated
+    /// margin.
+    pub fn market_value(&self) -> f64 {
+        if self.derivative {
+            self.unrealized() + self.isolated
+        } else {
+            self.notional()
+        }
+    }
+
+    /// `|notional|`.
     pub fn exposure(&self) -> f64 {
-        self.market_value().abs()
+        self.notional().abs()
+    }
+
+    /// This position valued at `price` instead of its last price.
+    pub(crate) fn at(mut self, price: f64) -> Self {
+        self.last_price = Some(price);
+        self
+    }
+
+    /// Applies a fill of `delta` (signed) at `price` and `fx` to the
+    /// position and to `cash`, fee included.
+    pub(crate) fn fill(
+        &mut self,
+        cash: &mut f64,
+        delta: f64,
+        price: f64,
+        fx: f64,
+        fee: f64,
+        terms: Terms,
+    ) -> FillEffect {
+        let before = self.quantity;
+        let after = before + delta;
+        let quantity = delta.abs();
+        self.multiplier = terms.multiplier;
+        self.derivative = terms.derivative;
+        let mut effect = FillEffect::default();
+        if terms.derivative {
+            let closing = if before != 0.0 && before.signum() != delta.signum() {
+                quantity.min(before.abs())
+            } else {
+                0.0
+            };
+            let opening = quantity - closing;
+            effect.realized =
+                closing * (price - self.avg_price) * before.signum() * terms.multiplier * fx;
+            if closing > 0.0 && self.isolated != 0.0 {
+                effect.released = self.isolated * closing / before.abs();
+                self.isolated -= effect.released;
+            }
+            *cash += effect.realized + effect.released - fee;
+            if opening > DUST
+                && let Some(rate) = terms.isolated_rate
+            {
+                let posted = opening * price * terms.multiplier * fx * rate;
+                *cash -= posted;
+                self.isolated += posted;
+            }
+        } else {
+            *cash -= delta * price * terms.multiplier * fx + fee;
+        }
+        if before == 0.0 || before.signum() == delta.signum() {
+            // Opening or adding: average the entry price.
+            self.avg_price = (self.avg_price * before.abs() + price * quantity) / after.abs();
+        } else if after.abs() < DUST {
+            self.avg_price = 0.0;
+        } else if after.signum() != before.signum() {
+            // Flipped: the rest opened at this price.
+            self.avg_price = price;
+        }
+        self.quantity = if after.abs() < DUST { 0.0 } else { after };
+        if self.quantity == 0.0 {
+            // Rounding leftovers of the isolated margin go back to cash.
+            *cash += self.isolated;
+            effect.released += self.isolated;
+            self.isolated = 0.0;
+        }
+        self.fx = fx;
+        if before == 0.0 {
+            // A new position is valued from its fill price until its next close.
+            self.last_price = Some(price);
+        }
+        effect
     }
 }
 
@@ -142,29 +292,24 @@ impl Portfolio {
         self.positions.iter().map(Position::exposure).sum()
     }
 
-    /// Gross exposure after a trade of `delta` shares (signed) at `price`
-    /// and `fx`, with that ticker valued at the trade price.
-    pub(crate) fn gross_after(&self, ticker: TickerId, delta: f64, price: f64, fx: f64) -> f64 {
-        let current = self.position(ticker);
-        self.gross_exposure() - current.exposure() + ((current.quantity + delta) * price * fx).abs()
-    }
-
-    /// Equity after a trade, with that ticker valued at the trade price.
-    pub(crate) fn equity_after(
+    /// The position and cash after a trade, without changing anything.
+    pub(crate) fn after_fill(
         &self,
         ticker: TickerId,
         delta: f64,
         price: f64,
         fx: f64,
         fee: f64,
-    ) -> f64 {
-        let current = self.position(ticker);
-        let cash = self.cash - delta * price * fx - fee;
-        cash + self.equity() - self.cash - current.market_value()
-            + (current.quantity + delta) * price * fx
+        terms: Terms,
+    ) -> (Position, f64) {
+        let mut pos = *self.position(ticker);
+        let mut cash = self.cash;
+        pos.fill(&mut cash, delta, price, fx, fee, terms);
+        (pos.at(price), cash)
     }
 
     /// Records a trade. The caller has checked cash, margin and position.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_fill(
         &mut self,
         ticker: TickerId,
@@ -173,42 +318,31 @@ impl Portfolio {
         price: f64,
         fx: f64,
         fee: f64,
-    ) {
+        terms: Terms,
+    ) -> FillEffect {
         let Some(pos) = self.positions.get_mut(ticker.0) else {
-            return;
+            return FillEffect::default();
         };
         let delta = match side {
             Side::Buy => quantity,
             Side::Sell => -quantity,
         };
-        self.cash -= delta * price * fx + fee;
-        let before = pos.quantity;
-        let after = before + delta;
-        if before == 0.0 || before.signum() == delta.signum() {
-            // Opening or adding: average the entry price.
-            pos.avg_price = (pos.avg_price * before.abs() + price * quantity) / after.abs();
-        } else if after.abs() < DUST {
-            pos.avg_price = 0.0;
-        } else if after.signum() != before.signum() {
-            // Flipped: the rest opened at this price.
-            pos.avg_price = price;
-        }
-        pos.quantity = if after.abs() < DUST { 0.0 } else { after };
-        pos.fx = fx;
-        if before == 0.0 {
-            // A new position is valued from its fill price until its next close.
-            pos.last_price = Some(price);
-        }
+        pos.fill(&mut self.cash, delta, price, fx, fee, terms)
     }
 
-    /// Whether `cost` can be paid in cash.
-    pub(crate) fn can_pay(&self, cost: f64) -> bool {
-        cost <= self.cash + DUST
-    }
-
-    /// Takes `amount` (base currency) from cash: interest, borrow fees.
+    /// Takes `amount` (base currency) from cash: interest, borrow fees,
+    /// funding.
     pub(crate) fn charge(&mut self, amount: f64) {
         self.cash -= amount;
+    }
+
+    /// Takes `amount` from `ticker`'s isolated margin (funding of an
+    /// isolated position).
+    #[cfg(feature = "crypto")]
+    pub(crate) fn charge_isolated(&mut self, ticker: TickerId, amount: f64) {
+        if let Some(pos) = self.positions.get_mut(ticker.0) {
+            pos.isolated -= amount;
+        }
     }
 
     /// Updates the price used to value `ticker`.
@@ -241,15 +375,57 @@ mod tests {
     use super::*;
 
     const T: TickerId = TickerId(0);
+    const S: Terms = Terms::SPOT;
+
+    #[test]
+    fn derivative_moves_cash_by_pnl_only() {
+        let fut = Terms {
+            multiplier: 50.0,
+            derivative: true,
+            isolated_rate: None,
+        };
+        let mut p = Portfolio::new(10_000.0, 1);
+        p.apply_fill(T, Side::Buy, 2.0, 100.0, 1.0, 5.0, fut);
+        assert_eq!(p.cash(), 9_995.0, "only the fee");
+        p.mark(T, 102.0, 0);
+        // 2 contracts * 2 points * 50.
+        assert_eq!(p.equity(), 9_995.0 + 200.0);
+        assert_eq!(p.position(T).exposure(), 2.0 * 102.0 * 50.0);
+        // Close one at 104: realizes 1 * 4 * 50 = 200.
+        p.apply_fill(T, Side::Sell, 1.0, 104.0, 1.0, 0.0, fut);
+        assert_eq!(p.cash(), 10_195.0);
+        assert_eq!(p.position(T).avg_price(), Some(100.0));
+    }
+
+    #[test]
+    fn isolated_margin_is_posted_and_released() {
+        let perp = Terms {
+            multiplier: 1.0,
+            derivative: true,
+            isolated_rate: Some(0.1),
+        };
+        let mut p = Portfolio::new(1_000.0, 1);
+        // 10 at 50: notional 500, 10x: 50 posted.
+        p.apply_fill(T, Side::Buy, 10.0, 50.0, 1.0, 0.0, perp);
+        assert_eq!(p.cash(), 950.0);
+        assert_eq!(p.position(T).isolated_margin(), 50.0);
+        assert_eq!(p.equity(), 1_000.0);
+        // Close half at 52: +10 P&L, 25 released.
+        p.apply_fill(T, Side::Sell, 5.0, 52.0, 1.0, 0.0, perp);
+        assert_eq!(p.cash(), 985.0);
+        p.apply_fill(T, Side::Sell, 5.0, 48.0, 1.0, 0.0, perp);
+        assert_eq!(p.cash(), 1_000.0);
+        assert_eq!(p.position(T).isolated_margin(), 0.0);
+    }
 
     #[test]
     fn long_round_trip() {
         let mut p = Portfolio::new(1_000.0, 1);
-        p.apply_fill(T, Side::Buy, 10.0, 10.0, 1.0, 1.0);
-        p.apply_fill(T, Side::Buy, 10.0, 20.0, 1.0, 1.0);
+        p.apply_fill(T, Side::Buy, 10.0, 10.0, 1.0, 1.0, S);
+        p.apply_fill(T, Side::Buy, 10.0, 20.0, 1.0, 1.0, S);
         assert_eq!(p.position(T).avg_price(), Some(15.0));
         assert_eq!(p.cash(), 1_000.0 - 300.0 - 2.0);
-        p.apply_fill(T, Side::Sell, 20.0, 30.0, 1.0, 0.0);
+        p.apply_fill(T, Side::Sell, 20.0, 30.0, 1.0, 0.0, S);
         assert!(!p.holds(T));
         assert_eq!(p.cash(), 1_000.0 - 302.0 + 600.0);
     }
@@ -257,14 +433,14 @@ mod tests {
     #[test]
     fn short_and_flip() {
         let mut p = Portfolio::new(1_000.0, 1);
-        p.apply_fill(T, Side::Sell, 10.0, 50.0, 1.0, 0.0);
+        p.apply_fill(T, Side::Sell, 10.0, 50.0, 1.0, 0.0, S);
         assert!(p.position(T).is_short());
         assert_eq!(p.cash(), 1_500.0);
         p.mark(T, 40.0, 0);
         // Short gained 10 per share.
         assert_eq!(p.equity(), 1_000.0 + 100.0);
         // Buy 15: covers 10, opens 5 long at 40.
-        p.apply_fill(T, Side::Buy, 15.0, 40.0, 1.0, 0.0);
+        p.apply_fill(T, Side::Buy, 15.0, 40.0, 1.0, 0.0, S);
         assert_eq!(p.position(T).quantity(), 5.0);
         assert_eq!(p.position(T).avg_price(), Some(40.0));
     }
@@ -272,7 +448,7 @@ mod tests {
     #[test]
     fn foreign_position_is_valued_in_base() {
         let mut p = Portfolio::new(1_000.0, 1);
-        p.apply_fill(T, Side::Buy, 10.0, 10.0, 1.1, 0.0);
+        p.apply_fill(T, Side::Buy, 10.0, 10.0, 1.1, 0.0, S);
         assert!((p.cash() - 890.0).abs() < 1e-9);
         p.mark(T, 10.0, 0);
         p.mark_fx(T, 1.2);

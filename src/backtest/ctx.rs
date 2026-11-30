@@ -198,26 +198,51 @@ impl<'a> View<'a> {
         self.fx.get(ticker.0).copied().flatten()
     }
 
-    /// Shares of `ticker` worth `value` in the base currency at its last
-    /// close, rounded toward zero to whole shares unless
+    /// Units of `ticker` (shares or contracts) worth `value` of notional in
+    /// the base currency at its last close, rounded toward zero to whole shares unless
     /// [`Config::with_fractional_shares`](crate::backtest::Config::with_fractional_shares).
     /// Negative for a negative value. 0 without a price or exchange rate.
     pub fn shares_for(&self, ticker: TickerId, value: f64) -> f64 {
         let price = self.series_of(ticker).last().map(|b| b.close());
+        let multiplier = self.multiplier(ticker);
         match (price, self.fx(ticker)) {
-            (Some(price), Some(fx)) if price > 0.0 && fx > 0.0 => self.round(value / (price * fx)),
+            (Some(price), Some(fx)) if price > 0.0 && fx > 0.0 => {
+                self.round(value / (price * multiplier * fx))
+            }
             _ => 0.0,
         }
     }
 
-    /// Shares to trade so that hitting a stop `stop_distance` away (in the
-    /// instrument's currency) loses `risk` in the base currency. Rounded
+    /// Price of `ticker` at which its position would be liquidated, every
+    /// other price staying at its last value: where its margin pool (the
+    /// cross pool, or its own when isolated) reaches maintenance. `None`
+    /// when flat, not on margin, or never liquidated (a long that survives
+    /// a price of 0).
+    pub fn liquidation_price(&self, ticker: TickerId) -> Option<f64> {
+        crate::backtest::margin::liquidation_price(self.config, self.portfolio, ticker.0)
+    }
+
+    /// Units to trade so that hitting a stop `stop_distance` away (in the
+    /// instrument's currency, per unit of the underlying) loses `risk` in
+    /// the base currency. Rounded
     /// like [`shares_for`](Self::shares_for). 0 for a distance of 0.
     pub fn risk_size(&self, risk: f64, stop_distance: f64) -> f64 {
+        let multiplier = self.multiplier(self.ticker);
         match self.fx(self.ticker) {
-            Some(fx) if stop_distance > 0.0 && fx > 0.0 => self.round(risk / (stop_distance * fx)),
+            Some(fx) if stop_distance > 0.0 && fx > 0.0 => {
+                self.round(risk / (stop_distance * multiplier * fx))
+            }
             _ => 0.0,
         }
+    }
+
+    /// Units of the underlying per unit of `ticker`'s quantity: 1 for
+    /// shares, the contract multiplier for futures.
+    pub fn multiplier(&self, ticker: TickerId) -> f64 {
+        self.config
+            .instrument
+            .get(ticker.0)
+            .map_or(1.0, |i| i.multiplier())
     }
 
     /// Rounds a quantity toward zero to whole shares, unless fractional

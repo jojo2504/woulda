@@ -7,16 +7,23 @@
 //!
 //! 1. **Advance**: their cursors move to the new bar.
 //! 2. **Carry**: on a margin account, interest on negative cash and the
-//!    borrow fee on shorts are charged for the time since the last slot.
+//!    borrow fee on shorts are charged for the time since the last slot,
+//!    and perpetuals pay their funding (feature `crypto`).
 //! 3. **Fill**: open orders on them try to fill on that bar
 //!    (sells first, then buys, each in submission order).
-//! 4. **Value**: their positions are marked at the bar's close, every
-//!    position at the latest exchange rate, and the account is recorded.
-//!    On a margin account below maintenance, every position gets a closing
-//!    market order and no rule runs on this slot (a margin call).
-//! 5. **Decide**: the rule runs once per traded ticker, with that ticker's
+//! 4. **Liquidate**: with margin (a margin account or derivatives), each
+//!    price moves from its open to its worst price of the bar (or along
+//!    finer bars, see [`Config::with_intrabar`]). An isolated position
+//!    whose margin runs out closes at that moment's price. If the cross
+//!    pool runs out (a margin call), every open order is cancelled, its
+//!    positions close at their price at that moment (or partly, with
+//!    [`Config::with_partial_liquidation`]), and no rule runs on this slot.
+//! 5. **Value**: positions are marked at the bar's close, every position at
+//!    the latest exchange rate, and the account is recorded. A pool below
+//!    maintenance at the close gets liquidation orders for the next bar.
+//! 6. **Decide**: the rule runs once per traded ticker, with that ticker's
 //!    own state, against the same portfolio and book.
-//! 6. **Apply**: the submissions, cancels and modifications the rules kept
+//! 7. **Apply**: the submissions, cancels and modifications the rules kept
 //!    are applied in ticker order. New orders fill from the next bar of
 //!    their ticker on.
 //!
@@ -35,12 +42,13 @@ use crate::backtest::config::{Config, DataPolicy, TickerId, Warmup};
 use crate::backtest::ctx::Action;
 use crate::backtest::errors::SetupError;
 use crate::backtest::fill::{Attempt, Legs, Pending};
+use crate::backtest::margin::{self, Totals};
 use crate::backtest::order::{Fill, Order, OrderId, Side, TimeInForce, Unfilled, UnfilledReason};
 #[cfg(feature = "yahoo")]
 use crate::data::yahoo::get_data;
 use crate::data::{self, Bar, BarData, CorporateAction, CorporateActionKind, Interval, Window};
 use crate::indicator::{Market, Memo};
-use crate::portfolio::{DUST, Portfolio};
+use crate::portfolio::{DUST, FillEffect, Portfolio};
 use crate::result::{BacktestResult, DataWarning, Direction, EquityPoint, Event, Trade};
 use crate::rule::Payable;
 
@@ -49,6 +57,16 @@ const YEAR: f64 = 31_557_600.0;
 
 /// Seconds in a day.
 const DAY: i64 = 86_400;
+
+/// How close finer bars must come to a bar's worst price (as a fraction of
+/// it) to resolve that bar: data sources aggregate slightly differently.
+const INTRABAR_TOLERANCE: f64 = 1e-3;
+
+/// Finer bars of one ticker, each with the slot of the bar it is in.
+type SubBars = Vec<(i64, Bar)>;
+
+/// One ticker's finer bar on a margin path: (ticker, open, worst, close).
+type Step = (usize, f64, f64, f64);
 
 /// One ticker's bars and corporate actions after validation, and the
 /// bars dropped.
@@ -64,6 +82,8 @@ struct Prepared {
     /// Closes of each ticker, side by side: valuing positions reads 8 bytes
     /// per bar instead of a whole bar.
     closes: Vec<Vec<f64>>,
+    /// Finer bars of each ticker (empty without intrabar data).
+    intrabar: Vec<SubBars>,
 }
 
 /// Runs a rule over market data.
@@ -80,6 +100,10 @@ struct Inputs {
     data: Vec<Option<Vec<Bar>>>,
     /// Corporate actions per ticker, indexed like `config.ticker`.
     actions: Vec<Vec<CorporateAction>>,
+    /// Finer bars per ticker, for [`Config::with_intrabar`].
+    intrabar: Vec<Option<Vec<Bar>>>,
+    /// Funding rates per ticker: (UTC seconds, rate), sorted.
+    funding: Vec<Vec<(i64, f64)>>,
 }
 
 impl<R: Payable> Engine<R> {
@@ -91,6 +115,8 @@ impl<R: Payable> Engine<R> {
                 config,
                 data: vec![None; n],
                 actions: vec![Vec::new(); n],
+                intrabar: vec![None; n],
+                funding: vec![Vec::new(); n],
             },
             rule,
         }
@@ -109,6 +135,43 @@ impl<R: Payable> Engine<R> {
     ) -> Result<(), SetupError> {
         let k = self.index(ticker)?;
         self.inputs.data[k] = Some(bars.into_iter().map(|b| b.to_bar()).collect());
+        Ok(())
+    }
+
+    /// Sets the finer bars of one ticker, replacing any previous ones, for
+    /// [`Config::with_intrabar`]. Bad bars are dropped. They are only read
+    /// to resolve margin calls inside a bar.
+    ///
+    /// # Errors
+    ///
+    /// [`SetupError::UnknownTicker`] if the config does not list `ticker`.
+    pub fn add_intrabar_data<D: BarData>(
+        &mut self,
+        ticker: &str,
+        bars: impl IntoIterator<Item = D>,
+    ) -> Result<(), SetupError> {
+        let k = self.index(ticker)?;
+        self.inputs.intrabar[k] = Some(bars.into_iter().map(|b| b.to_bar()).collect());
+        Ok(())
+    }
+
+    /// Sets the funding rates of a perpetual (feature `crypto`): one
+    /// `(UTC seconds, rate)` per payment, replacing the instrument's
+    /// constant rate. Longs pay `notional * rate` at each timestamp.
+    ///
+    /// # Errors
+    ///
+    /// [`SetupError::UnknownTicker`] if the config does not list `ticker`.
+    #[cfg(feature = "crypto")]
+    pub fn add_funding(
+        &mut self,
+        ticker: &str,
+        mut rates: Vec<(i64, f64)>,
+    ) -> Result<(), SetupError> {
+        let k = self.index(ticker)?;
+        rates.retain(|(_, r)| r.is_finite());
+        rates.sort_by_key(|(t, _)| *t);
+        self.inputs.funding[k] = rates;
         Ok(())
     }
 
@@ -147,6 +210,28 @@ impl<R: Payable> Engine<R> {
             self.inputs.data[k] = Some(bars);
             self.inputs.actions[k] = dividends;
         }
+        if let Some(fine) = self.inputs.config.intrabar {
+            let end = self.inputs.config.date_range.end;
+            // Yahoo keeps finer bars for a limited time: ask for what it has.
+            let kept = match fine {
+                Interval::M1 => time::Duration::days(7),
+                Interval::H1 => time::Duration::days(729),
+                Interval::D1 | Interval::W1 => time::Duration::days(365 * 100),
+                _ => time::Duration::days(59),
+            };
+            let from = start.max(OffsetDateTime::now_utc() - kept);
+            for k in 0..self.inputs.config.ticker.len() {
+                if self.inputs.config.reference[k] || from >= end {
+                    continue;
+                }
+                // Missing finer bars only mean the worst case is assumed.
+                if let Ok((bars, _)) =
+                    get_data(&provider, self.inputs.config.ticker[k], from, end, fine).await
+                {
+                    self.inputs.intrabar[k] = Some(bars);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -164,7 +249,13 @@ impl<R: Payable> Engine<R> {
         let states = (0..prepared.data.len())
             .map(|k| prepared_state(&self.rule, market, k))
             .collect();
-        Ok(simulate(&self.inputs.config, &self.rule, &prepared, states))
+        Ok(simulate(
+            &self.inputs.config,
+            &self.rule,
+            &prepared,
+            &self.inputs.funding,
+            states,
+        ))
     }
 
     /// Same as [`run`](Self::run), with data validation and
@@ -197,7 +288,13 @@ impl<R: Payable> Engine<R> {
             .into_par_iter()
             .map(|k| prepared_state(&self.rule, market, k))
             .collect();
-        Ok(simulate(&self.inputs.config, &self.rule, &prepared, states))
+        Ok(simulate(
+            &self.inputs.config,
+            &self.rule,
+            &prepared,
+            &self.inputs.funding,
+            states,
+        ))
     }
 
     /// Runs one backtest per parameter, in parallel, on this engine's
@@ -233,8 +330,8 @@ impl<R: Payable> Engine<R> {
     /// one to use, with the rule.
     ///
     /// Only settings that do not change which data is loaded may differ:
-    /// cash, fees, slippage, margin, volume limit, FX fee, fractional
-    /// shares and fit to cash. Changing the tickers, references,
+    /// cash, fees, slippage, margin, instruments (leverage, margins),
+    /// liquidation, volume limit, FX fee, fractional shares and fit to cash. Changing the tickers, references,
     /// currencies, session offsets, date range, interval, warm-up or data
     /// policy makes that variant [`SetupError::SweepChangesData`].
     ///
@@ -283,7 +380,7 @@ impl<R: Payable> Engine<R> {
                     .into_par_iter()
                     .map(|k| prepared_state(&rule, market, k))
                     .collect();
-                Ok(simulate(&config, &rule, &prepared, states))
+                Ok(simulate(&config, &rule, &prepared, &inputs.funding, states))
             })
             .collect()
     }
@@ -346,6 +443,7 @@ impl Inputs {
             warnings: Vec::new(),
             timeline: Vec::new(),
             closes: Vec::with_capacity(n),
+            intrabar: Vec::new(),
         };
         for result in checked {
             let (bars, actions, warnings) = result?;
@@ -357,7 +455,31 @@ impl Inputs {
             prepared.warnings.extend(warnings);
         }
         prepared.timeline = timeline(&prepared.data);
+        prepared.intrabar = (0..n).map(|k| self.sub_bars(k)).collect();
         Ok(prepared)
+    }
+
+    /// Finer bars of ticker `k` inside the traded range, each with the slot
+    /// of its bar. Bad ones are dropped.
+    fn sub_bars(&self, k: usize) -> SubBars {
+        let c = &self.config;
+        let (Some(fine), Some(raw)) = (c.intrabar, self.intrabar[k].as_deref()) else {
+            return Vec::new();
+        };
+        let window = Window {
+            load_start: self.window().start,
+            warmup_bars: None,
+            ..self.window()
+        };
+        let Ok((bars, _)) = data::prepare(raw, fine, 0, window, true) else {
+            return Vec::new();
+        };
+        bars.into_iter()
+            .map(|b| {
+                let original = b.known_at() - fine.seconds();
+                (c.interval.slot_at(original, c.session_offset[k]), b)
+            })
+            .collect()
     }
 
     /// Bars a run keeps.
@@ -432,6 +554,7 @@ fn simulate<Q: Payable>(
     c: &Config,
     rule: &Q,
     prepared: &Prepared,
+    funding: &[Vec<(i64, f64)>],
     mut states: Vec<Q::State>,
 ) -> BacktestResult {
     let data = &prepared.data;
@@ -472,6 +595,10 @@ fn simulate<Q: Payable>(
         },
         scratch: Scratch::default(),
         no_actions: prepared.actions.iter().all(Vec::is_empty),
+        has_margin: margin::has_margin(c),
+        insured: None,
+        intrabar: &prepared.intrabar,
+        funding,
     };
 
     let mut last_slot: Option<i64> = None;
@@ -482,11 +609,14 @@ fn simulate<Q: Payable>(
         }
         if let Some(prev) = last_slot {
             run.carry(t - prev);
+            #[cfg(feature = "crypto")]
+            run.funding(prev, t);
         }
         last_slot = Some(t);
         run.corporate_actions(t);
         run.fill(t);
         let intrabar = run.check_margin_intrabar(t);
+        run.settle(t);
         run.mark(t);
         let margin_call = intrabar || run.check_margin(t);
         let (equity, gross_exposure) = run.portfolio.totals();
@@ -602,6 +732,15 @@ struct Run<'a> {
     scratch: Scratch,
     /// No ticker has corporate actions.
     no_actions: bool,
+    /// A margin account, or derivatives: margin checks run.
+    has_margin: bool,
+    /// A cross-margined perpetual was liquidated on this slot.
+    insured: Option<usize>,
+    /// Finer bars per ticker.
+    intrabar: &'a [SubBars],
+    /// Funding rates per ticker.
+    #[cfg_attr(not(feature = "crypto"), allow(dead_code))]
+    funding: &'a [Vec<(i64, f64)>],
 }
 
 /// Buffers of [`Run::fill`], reused from slot to slot.
@@ -738,7 +877,7 @@ impl Run<'_> {
                 if q != 0.0
                     && let Some(price) = price
                 {
-                    self.force_close(k, price, false, t);
+                    self.force_close(k, q.abs(), price, false, false, t);
                 }
                 self.delisted[k] = true;
                 self.active[k] = false;
@@ -751,30 +890,64 @@ impl Run<'_> {
         }
     }
 
-    /// Closes ticker `k`'s position at `raw` now, outside the book
-    /// (margin call during the bar, delisting).
-    fn force_close(&mut self, k: usize, raw: f64, slip: bool, t: i64) {
-        let ticker = TickerId(k);
-        let held = self.portfolio.position(ticker).quantity();
-        if held == 0.0 {
-            return;
-        }
-        let side = if held > 0.0 { Side::Sell } else { Side::Buy };
+    /// Fill price, fee and penalty of closing `quantity` of ticker `k` at
+    /// `raw` (before slippage), with exchange rate `fx`.
+    #[allow(clippy::too_many_arguments)]
+    fn close_terms(
+        &self,
+        k: usize,
+        side: Side,
+        quantity: f64,
+        raw: f64,
+        slip: bool,
+        liquidation: bool,
+        fx: f64,
+    ) -> (f64, f64, f64) {
         let price = if slip {
             self.config.slipped(k, side, raw)
         } else {
             raw
         };
+        let notional = price * quantity * self.config.instrument[k].multiplier() * fx;
+        let penalty = if liquidation {
+            notional * self.config.liquidation.penalty
+        } else {
+            0.0
+        };
+        (price, self.fee(k, notional, quantity) + penalty, penalty)
+    }
+
+    /// Closes `quantity` of ticker `k`'s position at `raw` now, outside the
+    /// book (liquidation during the bar, delisting).
+    fn force_close(
+        &mut self,
+        k: usize,
+        quantity: f64,
+        raw: f64,
+        slip: bool,
+        liquidation: bool,
+        t: i64,
+    ) {
+        let ticker = TickerId(k);
+        let held = self.portfolio.position(ticker).quantity();
+        let quantity = quantity.min(held.abs());
+        if quantity <= DUST {
+            return;
+        }
+        let side = if held > 0.0 { Side::Sell } else { Side::Buy };
         let fx = self
             .fx(k, true)
             .unwrap_or(self.portfolio.position(ticker).fx());
-        let quantity = held.abs();
-        let fee = self.fee(k, price * quantity * fx);
+        let (price, fee, penalty) = self.close_terms(k, side, quantity, raw, slip, liquidation, fx);
+        let delta = if held > 0.0 { -quantity } else { quantity };
         let id = self.next_id;
         self.next_id += 1;
-        self.track(k, held, -held, price, fx, fee, t);
-        self.portfolio
-            .apply_fill(ticker, side, quantity, price, fx, fee);
+        self.track(k, held, delta, price, fx, fee, t);
+        let notional = price * quantity * self.config.instrument[k].multiplier() * fx;
+        let terms = margin::terms(self.config, k, notional);
+        let effect = self
+            .portfolio
+            .apply_fill(ticker, side, quantity, price, fx, fee, terms);
         self.result.fills.push(Fill {
             order_id: id,
             ticker,
@@ -785,67 +958,424 @@ impl Run<'_> {
             fee,
             timestamp: t,
         });
+        if liquidation {
+            self.liquidated(k, quantity, price, penalty, effect, fee, t);
+        }
     }
 
-    /// Margin check during the bar, assuming every position on a ticker
-    /// with a bar now touched its worst price (low for longs, high for
-    /// shorts). On a call, those positions close at once at that price,
-    /// the others get a closing market order, every open order is
-    /// cancelled, and it returns `true`. Assuming all worst prices at once
-    /// is conservative.
-    fn check_margin_intrabar(&mut self, t: i64) -> bool {
-        let Some(m) = self.config.margin else {
-            return false;
+    /// Records a liquidation fill of ticker `k`. An isolated perpetual may
+    /// not lose more than its margin: the insurance fund pays the rest.
+    #[allow(clippy::too_many_arguments)]
+    fn liquidated(
+        &mut self,
+        k: usize,
+        quantity: f64,
+        price: f64,
+        penalty: f64,
+        effect: FillEffect,
+        fee: f64,
+        t: i64,
+    ) {
+        self.result.events.push(Event::Liquidation {
+            timestamp: t,
+            ticker: TickerId(k),
+            quantity,
+            price,
+            penalty,
+        });
+        if !self.config.instrument[k].caps_loss() {
+            return;
+        }
+        if margin::is_isolated(self.config, k) {
+            let net = effect.realized + effect.released - fee;
+            if net < 0.0 {
+                self.cover(k, -net, t);
+            }
+        } else {
+            // Settled once the slot's liquidations are done.
+            self.insured = Some(k);
+        }
+    }
+
+    /// After a slot's liquidations of cross-margined perpetuals: the cross
+    /// pool cannot end below zero, the insurance fund pays the rest.
+    fn settle(&mut self, t: i64) {
+        if let Some(k) = self.insured.take() {
+            let equity = margin::cross(self.config, &self.portfolio).equity;
+            if equity < 0.0 {
+                self.cover(k, -equity, t);
+            }
+        }
+    }
+
+    /// The insurance fund pays `amount` for ticker `k`'s liquidation.
+    fn cover(&mut self, k: usize, amount: f64, t: i64) {
+        self.portfolio.charge(-amount);
+        if let Some(i) = self
+            .result
+            .trades
+            .iter()
+            .rposition(|tr| tr.ticker.index() == k)
+        {
+            self.result.trades[i].pnl += amount;
+        }
+        self.result.events.push(Event::InsuranceFund {
+            timestamp: t,
+            ticker: TickerId(k),
+            amount,
+        });
+    }
+
+    /// Price each position is valued at: its last price.
+    fn marks(&self) -> Vec<f64> {
+        self.portfolio
+            .positions()
+            .iter()
+            .map(|p| p.last_price().or(p.avg_price()).unwrap_or(0.0))
+            .collect()
+    }
+
+    /// Worst price of ticker `k`'s bar for its position: the low for a
+    /// long, the high for a short.
+    fn worst(&self, k: usize, bar: &Bar) -> f64 {
+        if self.portfolio.position(TickerId(k)).quantity() > 0.0 {
+            bar.low()
+        } else {
+            bar.high()
+        }
+    }
+
+    /// Finer bars of this slot for every ticker in `movers`, grouped by
+    /// time: `(ticker, open, worst, close)`. `None` unless every mover has
+    /// finer bars that reach its bar's worst price.
+    fn sub_path(&self, t: i64, movers: &[usize]) -> Option<Vec<Vec<Step>>> {
+        self.config.intrabar?;
+        let mut all: Vec<(i64, usize, f64, f64, f64)> = Vec::new();
+        for &k in movers {
+            let bar = self.current(k)?;
+            let subs = self.intrabar.get(k)?;
+            let lo = subs.partition_point(|(slot, _)| *slot < t);
+            let hi = subs.partition_point(|(slot, _)| *slot <= t);
+            let subs = subs.get(lo..hi)?;
+            if subs.is_empty() {
+                return None;
+            }
+            let long = self.portfolio.position(TickerId(k)).quantity() > 0.0;
+            let main = self.worst(k, bar);
+            let reached = if long {
+                let low = subs
+                    .iter()
+                    .map(|(_, b)| b.low())
+                    .fold(f64::INFINITY, f64::min);
+                low <= main + INTRABAR_TOLERANCE * main.abs()
+            } else {
+                let high = subs
+                    .iter()
+                    .map(|(_, b)| b.high())
+                    .fold(f64::NEG_INFINITY, f64::max);
+                high >= main - INTRABAR_TOLERANCE * main.abs()
+            };
+            if !reached {
+                return None;
+            }
+            for (_, b) in subs {
+                let worst = if long { b.low() } else { b.high() };
+                all.push((b.timestamp(), k, b.open(), worst, b.close()));
+            }
+        }
+        all.sort_by_key(|&(ts, k, ..)| (ts, k));
+        let mut groups: Vec<Vec<Step>> = Vec::new();
+        let mut last = None;
+        for (ts, k, open, worst, close) in all {
+            if last != Some(ts) {
+                groups.push(Vec::new());
+                last = Some(ts);
+            }
+            if let Some(g) = groups.last_mut() {
+                g.push((k, open, worst, close));
+            }
+        }
+        Some(groups)
+    }
+
+    /// Where a pool breaks during this bar. `surplus` values it at given
+    /// prices (indexed by ticker). Movers go from their open to their worst
+    /// price, or along their finer bars when they resolve the bar; other
+    /// tickers stay at their last price. Returns the prices at the breach
+    /// and whether finer bars decided it.
+    fn breach(
+        &self,
+        t: i64,
+        movers: &[usize],
+        surplus: &dyn Fn(&[f64]) -> f64,
+    ) -> Option<(Vec<f64>, bool)> {
+        let marks = self.marks();
+        let ends: Vec<(usize, f64, f64)> = movers
+            .iter()
+            .filter_map(|&k| {
+                let bar = self.current(k)?;
+                Some((k, bar.open(), self.worst(k, bar)))
+            })
+            .collect();
+        let along = |base: &[f64], legs: &[(usize, f64, f64)], s: f64| -> Vec<f64> {
+            let mut p = base.to_vec();
+            for &(k, from, to) in legs {
+                p[k] = from + s * (to - from);
+            }
+            p
         };
-        let mut equity = self.portfolio.equity();
-        let mut gross = 0.0;
-        let mut worst: Vec<Option<f64>> = vec![None; self.data.len()];
-        for (k, slot) in worst.iter_mut().enumerate() {
-            let pos = *self.portfolio.position(TickerId(k));
-            let q = pos.quantity();
-            if q == 0.0 {
+        // Safe even at every worst price: no breach, whatever the path.
+        if surplus(&along(&marks, &ends, 1.0)) >= 0.0 {
+            return None;
+        }
+        if let Some(groups) = self.sub_path(t, movers) {
+            let mut current = marks;
+            for group in groups {
+                let legs: Vec<(usize, f64, f64)> = group
+                    .iter()
+                    .map(|&(k, open, worst, _)| (k, open, worst))
+                    .collect();
+                if let Some(s) = margin::first_breach(|s| surplus(&along(&current, &legs, s))) {
+                    return Some((along(&current, &legs, s), true));
+                }
+                for &(k, _, _, close) in &group {
+                    current[k] = close;
+                }
+            }
+            return None;
+        }
+        margin::first_breach(|s| surplus(&along(&marks, &ends, s)))
+            .map(|s| (along(&marks, &ends, s), false))
+    }
+
+    /// Tickers in the cross pool.
+    fn cross_members(&self) -> Vec<usize> {
+        (0..self.data.len())
+            .filter(|&k| {
+                let pos = self.portfolio.position(TickerId(k));
+                pos.quantity() != 0.0
+                    && !margin::is_isolated(self.config, k)
+                    && margin::cross_part(self.config, k, pos) != Totals::default()
+            })
+            .collect()
+    }
+
+    /// The cross pool of `portfolio` with `members` valued at `prices`.
+    fn cross_at(&self, portfolio: &Portfolio, members: &[usize], prices: &[f64]) -> Totals {
+        let mut t = Totals {
+            equity: portfolio.cash(),
+            ..Totals::default()
+        };
+        for &k in members {
+            let pos = portfolio.position(TickerId(k)).at(prices[k]);
+            t.add(margin::cross_part(self.config, k, &pos));
+        }
+        t
+    }
+
+    /// Closes `quantity` of ticker `k` at `raw` in a copy of the portfolio.
+    fn simulate_close(&self, portfolio: &mut Portfolio, k: usize, quantity: f64, raw: f64) {
+        let ticker = TickerId(k);
+        let pos = *portfolio.position(ticker);
+        let quantity = quantity.min(pos.quantity().abs());
+        if quantity <= DUST {
+            return;
+        }
+        let side = if pos.quantity() > 0.0 {
+            Side::Sell
+        } else {
+            Side::Buy
+        };
+        let fx = pos.fx();
+        let (price, fee, _) = self.close_terms(k, side, quantity, raw, true, true, fx);
+        let notional = price * quantity * pos.multiplier() * fx;
+        let terms = margin::terms(self.config, k, notional);
+        portfolio.apply_fill(ticker, side, quantity, price, fx, fee, terms);
+    }
+
+    /// Partial liquidation: what to close of `candidates` (at `at`) so that
+    /// the pool survives at `stress` prices, largest losers first. The
+    /// flag is `false` when closing every candidate is not enough.
+    fn plan_partial(
+        &self,
+        members: &[usize],
+        candidates: &[usize],
+        at: &[f64],
+        stress: &[f64],
+    ) -> (Vec<(usize, f64)>, bool) {
+        let survives = |p: &Portfolio| self.cross_at(p, members, stress).surplus() >= 0.0;
+        let mut order: Vec<usize> = candidates.to_vec();
+        let loss = |k: usize| self.portfolio.position(TickerId(k)).at(at[k]).unrealized();
+        order.sort_by(|&a, &b| loss(a).total_cmp(&loss(b)));
+        let mut sim = self.portfolio.clone();
+        let mut plan = Vec::new();
+        for k in order {
+            if survives(&sim) {
+                return (plan, true);
+            }
+            let held = sim.position(TickerId(k)).quantity().abs();
+            let mut full = sim.clone();
+            self.simulate_close(&mut full, k, held, at[k]);
+            if !survives(&full) {
+                sim = full;
+                plan.push((k, held));
                 continue;
             }
-            let mark = pos.last_price().or(pos.avg_price()).unwrap_or(0.0);
-            let price = match self.current(k) {
-                Some(bar) => {
-                    let p = if q > 0.0 { bar.low() } else { bar.high() };
-                    *slot = Some(p);
-                    p
+            // Smallest part of this position that is enough.
+            let (mut lo, mut hi) = (0.0, held);
+            for _ in 0..60 {
+                let mid = (lo + hi) / 2.0;
+                let mut trial = sim.clone();
+                self.simulate_close(&mut trial, k, mid, at[k]);
+                if survives(&trial) {
+                    hi = mid;
+                } else {
+                    lo = mid;
                 }
-                None => mark,
+            }
+            let quantity = if self.config.fractional {
+                hi
+            } else {
+                hi.ceil().min(held)
             };
-            equity += q * (price - mark) * pos.fx();
-            gross += (q * price * pos.fx()).abs();
+            plan.push((k, quantity));
+            return (plan, true);
         }
-        let requirement = m.maintenance * gross;
-        if gross <= DUST || equity >= requirement {
-            return false;
-        }
+        let enough = survives(&sim);
+        (plan, enough)
+    }
+
+    /// Cancels every open order (margin call).
+    fn cancel_book(&mut self, t: i64) {
         for p in std::mem::take(&mut self.book) {
             self.result
                 .unfilled
                 .push(unfilled(&p, t, UnfilledReason::MarginCall));
         }
-        for (k, price) in worst.into_iter().enumerate() {
-            let q = self.portfolio.position(TickerId(k)).quantity();
-            match price {
-                Some(price) => self.force_close(k, price, true, t),
-                None if q != 0.0 => {
-                    let side = if q > 0.0 { Side::Sell } else { Side::Buy };
-                    let id = self.next_id;
-                    self.next_id += 1;
-                    self.book(t, id, Order::market(TickerId(k), side, q.abs()), None, None);
-                }
-                None => {}
+    }
+
+    /// Cancels the open orders of ticker `k` (its isolated liquidation).
+    fn cancel_ticker(&mut self, k: usize, t: i64) {
+        let (gone, kept): (Vec<Pending>, Vec<Pending>) = std::mem::take(&mut self.book)
+            .into_iter()
+            .partition(|p| p.order.ticker.0 == k);
+        self.book = kept;
+        for p in gone {
+            self.result
+                .unfilled
+                .push(unfilled(&p, t, UnfilledReason::MarginCall));
+        }
+    }
+
+    /// Books a market order closing `quantity` of ticker `k` on its next
+    /// bar, as a liquidation.
+    fn book_liquidation(&mut self, t: i64, k: usize, quantity: f64) {
+        let q = self.portfolio.position(TickerId(k)).quantity();
+        let quantity = quantity.min(q.abs());
+        if quantity <= DUST {
+            return;
+        }
+        let side = if q > 0.0 { Side::Sell } else { Side::Buy };
+        let id = self.next_id;
+        self.next_id += 1;
+        self.book(
+            t,
+            id,
+            Order::market(TickerId(k), side, quantity),
+            None,
+            None,
+        );
+        if let Some(p) = self.book.last_mut()
+            && p.id == id
+        {
+            p.liquidation = true;
+        }
+    }
+
+    /// Liquidations during the bar: each isolated position alone, then the
+    /// cross pool. Returns `true` on a cross margin call.
+    fn check_margin_intrabar(&mut self, t: i64) -> bool {
+        if !self.has_margin {
+            return false;
+        }
+        let config = self.config;
+        // Isolated positions.
+        for k in 0..self.data.len() {
+            let pos = *self.portfolio.position(TickerId(k));
+            if pos.quantity() == 0.0 || !margin::is_isolated(config, k) || self.current(k).is_none()
+            {
+                continue;
+            }
+            let surplus =
+                |prices: &[f64]| margin::isolated_pool(config, k, &pos.at(prices[k])).surplus();
+            if let Some((prices, _)) = self.breach(t, &[k], &surplus) {
+                self.cancel_ticker(k, t);
+                self.force_close(k, pos.quantity().abs(), prices[k], true, true, t);
             }
         }
+        // Cross pool.
+        let members = self.cross_members();
+        if members.is_empty() {
+            return false;
+        }
+        let movers: Vec<usize> = members
+            .iter()
+            .copied()
+            .filter(|&k| self.current(k).is_some())
+            .collect();
+        let portfolio = &self.portfolio;
+        let surplus = |prices: &[f64]| self.cross_at(portfolio, &members, prices).surplus();
+        let Some((prices, resolved)) = self.breach(t, &movers, &surplus) else {
+            return false;
+        };
+        let at_breach = self.cross_at(&self.portfolio, &members, &prices);
         self.result.events.push(Event::MarginCall {
             timestamp: t,
             intrabar: true,
-            equity,
-            requirement,
+            resolved,
+            equity: at_breach.equity,
+            requirement: at_breach.maintenance,
         });
+        self.cancel_book(t);
+        // Stress: every mover at its worst price of the bar.
+        let mut stress = self.marks();
+        for &k in &movers {
+            if let Some(bar) = self.current(k) {
+                stress[k] = self.worst(k, bar);
+            }
+        }
+        let (plan, enough) = if config.liquidation.partial {
+            self.plan_partial(&members, &movers, &prices, &stress)
+        } else {
+            (Vec::new(), false)
+        };
+        let closes: Vec<(usize, f64)> = if config.liquidation.partial {
+            plan
+        } else {
+            movers
+                .iter()
+                .map(|&k| (k, self.portfolio.position(TickerId(k)).quantity().abs()))
+                .collect()
+        };
+        for (k, quantity) in closes {
+            self.force_close(k, quantity, prices[k], true, true, t);
+        }
+        if !enough {
+            // Positions without a bar now close at their next open.
+            for &k in &members {
+                if !movers.contains(&k) {
+                    let q = self.portfolio.position(TickerId(k)).quantity().abs();
+                    self.book_liquidation(t, k, q);
+                }
+            }
+            if config.liquidation.partial {
+                // Not enough: close what is left of the movers too.
+                for &k in &movers {
+                    let q = self.portfolio.position(TickerId(k)).quantity().abs();
+                    self.force_close(k, q, prices[k], true, true, t);
+                }
+            }
+        }
         true
     }
 
@@ -861,12 +1391,47 @@ impl Run<'_> {
         }
         for k in 0..self.data.len() {
             let pos = *self.portfolio.position(TickerId(k));
-            if pos.is_short() {
+            if pos.is_short() && !pos.is_derivative() {
                 let fee = pos.exposure() * m.borrow_rate * years;
                 self.portfolio.charge(fee);
                 if let Some(i) = self.open_trade[k] {
                     self.result.trades[i].pnl -= fee;
                 }
+            }
+        }
+    }
+
+    /// Funding of perpetuals for the payments in `(from, to]`, at each
+    /// position's last price. Isolated positions pay from their margin.
+    #[cfg(feature = "crypto")]
+    fn funding(&mut self, from: i64, to: i64) {
+        for k in 0..self.data.len() {
+            let Some((rate, interval)) = self.config.instrument[k].funding() else {
+                continue;
+            };
+            let pos = *self.portfolio.position(TickerId(k));
+            if pos.quantity() == 0.0 {
+                continue;
+            }
+            let series = &self.funding[k];
+            let total = if series.is_empty() {
+                (to.div_euclid(interval) - from.div_euclid(interval)) as f64 * rate
+            } else {
+                let lo = series.partition_point(|(ts, _)| *ts <= from);
+                let hi = series.partition_point(|(ts, _)| *ts <= to);
+                series[lo..hi].iter().map(|(_, r)| r).sum()
+            };
+            if total == 0.0 {
+                continue;
+            }
+            let pay = crate::backtest::instrument::funding_payment(&pos, total);
+            if margin::is_isolated(self.config, k) {
+                self.portfolio.charge_isolated(TickerId(k), pay);
+            } else {
+                self.portfolio.charge(pay);
+            }
+            if let Some(i) = self.open_trade[k] {
+                self.result.trades[i].pnl -= pay;
             }
         }
     }
@@ -893,39 +1458,74 @@ impl Run<'_> {
         }
     }
 
-    /// Margin call check. On a call: cancels every open order, sends a
-    /// closing market order for every position, and returns `true`.
+    /// Margin check at the close. Isolated positions below maintenance get
+    /// a liquidation order for their next bar. When the cross pool is below
+    /// maintenance (a margin call): every open order is cancelled, and its
+    /// positions (or, with partial liquidation, the largest losers, as much
+    /// as needed) get liquidation orders. Returns `true` on a margin call.
     fn check_margin(&mut self, t: i64) -> bool {
-        let Some(m) = self.config.margin else {
-            return false;
-        };
-        let gross = self.portfolio.gross_exposure();
-        let equity = self.portfolio.equity();
-        let requirement = m.maintenance * gross;
-        if gross <= DUST || equity >= requirement {
+        if !self.has_margin {
             return false;
         }
-        for p in std::mem::take(&mut self.book) {
-            self.result
-                .unfilled
-                .push(unfilled(&p, t, UnfilledReason::MarginCall));
-        }
+        // The cross pool first: its margin call cancels every open order.
+        let called = self.check_cross_at_close(t);
+        let config = self.config;
         for k in 0..self.data.len() {
-            let q = self.portfolio.position(TickerId(k)).quantity();
-            if q == 0.0 {
-                continue;
+            let pos = *self.portfolio.position(TickerId(k));
+            if pos.quantity() != 0.0
+                && margin::is_isolated(config, k)
+                && margin::isolated_pool(config, k, &pos).surplus() < 0.0
+                && !self
+                    .book
+                    .iter()
+                    .any(|p| p.liquidation && p.order.ticker.0 == k)
+            {
+                self.cancel_ticker(k, t);
+                self.book_liquidation(t, k, pos.quantity().abs());
             }
-            let side = if q > 0.0 { Side::Sell } else { Side::Buy };
-            let id = self.next_id;
-            self.next_id += 1;
-            self.book(t, id, Order::market(TickerId(k), side, q.abs()), None, None);
+        }
+        called
+    }
+
+    /// The cross pool part of [`check_margin`](Self::check_margin).
+    fn check_cross_at_close(&mut self, t: i64) -> bool {
+        let config = self.config;
+        let members = self.cross_members();
+        if members.is_empty() {
+            return false;
+        }
+        let marks = self.marks();
+        let pool = self.cross_at(&self.portfolio, &members, &marks);
+        if pool.surplus() >= 0.0 {
+            return false;
         }
         self.result.events.push(Event::MarginCall {
             timestamp: t,
             intrabar: false,
-            equity,
-            requirement,
+            resolved: false,
+            equity: pool.equity,
+            requirement: pool.maintenance,
         });
+        self.cancel_book(t);
+        let plan = if config.liquidation.partial {
+            match self.plan_partial(&members, &members, &marks, &marks) {
+                (plan, true) => plan,
+                _ => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        let plan = if plan.is_empty() {
+            members
+                .iter()
+                .map(|&k| (k, self.portfolio.position(TickerId(k)).quantity().abs()))
+                .collect()
+        } else {
+            plan
+        };
+        for (k, quantity) in plan {
+            self.book_liquidation(t, k, quantity);
+        }
         true
     }
 
@@ -1207,15 +1807,26 @@ impl Run<'_> {
             }
             Err(reason) => return Err(reason),
         };
-        let fee = self.fee(k, price * quantity * fx);
+        let notional = price * quantity * c.instrument[k].multiplier() * fx;
+        let penalty = if p.liquidation {
+            notional * c.liquidation.penalty
+        } else {
+            0.0
+        };
+        let fee = self.fee(k, notional, quantity) + penalty;
         let delta = match order.side {
             Side::Buy => quantity,
             Side::Sell => -quantity,
         };
         let held = self.portfolio.position(order.ticker).quantity();
         self.track(k, held, delta, price, fx, fee, t);
-        self.portfolio
-            .apply_fill(order.ticker, order.side, quantity, price, fx, fee);
+        let terms = margin::terms(c, k, notional);
+        let effect =
+            self.portfolio
+                .apply_fill(order.ticker, order.side, quantity, price, fx, fee, terms);
+        if p.liquidation {
+            self.liquidated(k, quantity, price, penalty, effect, fee, t);
+        }
         let fill = Fill {
             order_id: p.id,
             ticker: order.ticker,
@@ -1229,18 +1840,25 @@ impl Run<'_> {
         Ok((fill, short))
     }
 
-    /// Fee on a trade of `notional` (base currency) in ticker `k`, FX fee included.
-    fn fee(&self, k: usize, notional: f64) -> f64 {
+    /// Fee on a trade of `quantity` units and `notional` (base currency) in
+    /// ticker `k`, FX fee included.
+    fn fee(&self, k: usize, notional: f64, quantity: f64) -> f64 {
         let fx_fee = if self.fx_source[k].is_some() {
             notional * self.config.fx_fee
         } else {
             0.0
         };
-        self.config.fee.on(notional) + fx_fee
+        self.config.fee.on(notional, quantity) + fx_fee
     }
 
     /// Whether cash, margin and position allow trading `quantity` at
     /// `price` (instrument currency) and `fx`.
+    ///
+    /// Shares in a cash account are paid from the cash not needed as
+    /// margin, and cannot be sold short. Any other trade that adds to the
+    /// initial requirement (or posts isolated margin) needs the cross
+    /// pool's equity after it to cover its initial requirement. Trades
+    /// that cut exposure are always allowed.
     fn allowed(
         &self,
         order: Order,
@@ -1248,36 +1866,48 @@ impl Run<'_> {
         price: f64,
         fx: f64,
     ) -> Result<(), UnfilledReason> {
+        let c = self.config;
         let k = order.ticker.0;
-        let fee = self.fee(k, price * quantity * fx);
+        let inst = &c.instrument[k];
+        let notional = price * quantity * inst.multiplier() * fx;
+        let fee = self.fee(k, notional, quantity);
         let held = self.portfolio.position(order.ticker).quantity();
         let delta = match order.side {
             Side::Buy => quantity,
             Side::Sell => -quantity,
         };
-        match self.config.margin {
-            None => match order.side {
-                Side::Buy if !self.portfolio.can_pay(price * quantity * fx + fee) => {
-                    Err(UnfilledReason::InsufficientFunds)
-                }
-                Side::Sell if quantity > held.max(0.0) + DUST => {
-                    Err(UnfilledReason::InsufficientPosition)
-                }
-                _ => Ok(()),
-            },
-            Some(m) => {
-                // Trades that cut exposure are always allowed.
-                let before = self.portfolio.gross_exposure();
-                let after = self.portfolio.gross_after(order.ticker, delta, price, fx);
-                let equity = self
-                    .portfolio
-                    .equity_after(order.ticker, delta, price, fx, fee);
-                if after > before + DUST && equity < m.initial * after {
-                    Err(UnfilledReason::InsufficientMargin)
-                } else {
-                    Ok(())
-                }
-            }
+        let cash_shares = c.margin.is_none() && !inst.is_derivative();
+        if cash_shares && order.side == Side::Sell && quantity > held.max(0.0) + DUST {
+            return Err(UnfilledReason::InsufficientPosition);
+        }
+        if !self.has_margin {
+            // Cash only: the fast path.
+            return if order.side == Side::Buy && notional + fee > self.portfolio.cash() + DUST {
+                Err(UnfilledReason::InsufficientFunds)
+            } else {
+                Ok(())
+            };
+        }
+        let terms = margin::terms(c, k, notional);
+        let (pos, cash) = self
+            .portfolio
+            .after_fill(order.ticker, delta, price, fx, fee, terms);
+        let before = margin::cross(c, &self.portfolio);
+        let after = margin::cross_with(c, &self.portfolio, before, k, &pos, cash);
+        if cash_shares {
+            return if order.side == Side::Buy
+                && (cash < -DUST || after.equity < after.initial - DUST)
+            {
+                Err(UnfilledReason::InsufficientFunds)
+            } else {
+                Ok(())
+            };
+        }
+        let posts = terms.isolated_rate.is_some() && (held + delta).abs() > held.abs() + DUST;
+        if (after.initial > before.initial + DUST || posts) && after.equity < after.initial {
+            Err(UnfilledReason::InsufficientMargin)
+        } else {
+            Ok(())
         }
     }
 
@@ -1313,8 +1943,10 @@ impl Run<'_> {
             0.0
         };
         let opening = quantity - closing;
-        // Cash received (negative when paying), in the base currency.
-        let flow = |q: f64| -delta.signum() * q * price * fx;
+        let multiplier = self.config.instrument[k].multiplier();
+        // Cash received (negative when paying), in the base currency, as
+        // if the notional were paid: the sum over a round trip is its P&L.
+        let flow = |q: f64| -delta.signum() * q * price * multiplier * fx;
 
         if closing > 0.0
             && let Some(i) = self.open_trade[k]
@@ -1367,7 +1999,7 @@ impl Run<'_> {
             *entered += opening;
             trade.pnl += flow(opening) - part_fee;
             trade.fees += part_fee;
-            trade.cost += price * opening * fx;
+            trade.cost += price * opening * multiplier * fx;
             trade.quantity = trade.quantity.max((held + delta).abs());
         }
     }
@@ -1376,7 +2008,7 @@ impl Run<'_> {
     fn finish(mut self) -> BacktestResult {
         for (k, open) in self.open_trade.iter().enumerate() {
             if let Some(i) = *open {
-                self.result.trades[i].pnl += self.portfolio.position(TickerId(k)).market_value();
+                self.result.trades[i].pnl += self.portfolio.position(TickerId(k)).notional();
             }
         }
         self.result.open_orders = self.book.iter().map(|p| (p.id, p.order)).collect();
@@ -2188,14 +2820,167 @@ mod tests {
             .with_cash(1_000.0)
             .with_margin(Margin::reg_t());
         let r = engine(cfg, rule, vec![("A", bars)]).run().unwrap();
-        // Hit during the bar of day 2: closed at once, at that bar's low.
+        // Day 2 opens at 6, past the liquidation price (6.67): closed at the open.
         assert!(matches!(
             r.events[..],
-            [Event::MarginCall { timestamp, intrabar: true, .. }] if timestamp == 2 * DAY
+            [
+                Event::MarginCall { timestamp, intrabar: true, resolved: false, .. },
+                Event::Liquidation { quantity, price, .. },
+            ] if timestamp == 2 * DAY && quantity == 200.0 && price == 6.0
         ));
         assert!(!r.portfolio.holds(TickerId(0)));
         let last = r.fills.last().unwrap();
         assert_eq!((last.timestamp, last.price), (2 * DAY, 6.0));
+    }
+
+    /// Buys 200 of every ticker on the first bar (2x on 1000 cash for one
+    /// ticker), on a Reg T margin account.
+    fn levered(tickers: Vec<Ticker>, quantity: f64) -> (Config, impl Payable<State = ()>) {
+        use crate::backtest::config::Margin;
+        let rule = FnPay(move |ctx: &mut Ctx| {
+            if ctx.series().len() == 1 {
+                ctx.buy(quantity);
+            }
+            pass()
+        });
+        let cfg = config(tickers)
+            .with_cash(1_000.0)
+            .with_margin(Margin::reg_t());
+        (cfg, rule)
+    }
+
+    #[test]
+    fn liquidates_at_the_liquidation_price() {
+        let (cfg, rule) = levered(vec!["A"], 200.0);
+        // Opens at 10, falls to 5: the pool hits maintenance at 1000 / 150.
+        let bars = vec![
+            flat(0, 10.0),
+            flat(1, 10.0),
+            test_bar(2 * DAY, 10.0, 10.0, 5.0, 9.0),
+            flat(3, 9.0),
+        ];
+        let cfg = cfg.with_liquidation_penalty(0.01);
+        let r = engine(cfg, rule, vec![("A", bars)]).run().unwrap();
+        let liq = 1_000.0 / 150.0;
+        let f = r.fills.last().unwrap();
+        assert!((f.price - liq).abs() < 1e-6, "{}", f.price);
+        let penalty = 0.01 * 200.0 * liq;
+        assert!((f.fee - penalty).abs() < 1e-6);
+        assert!(matches!(
+            r.events[1],
+            Event::Liquidation { penalty: p, .. } if (p - penalty).abs() < 1e-6
+        ));
+        // Cash: -1000 + 200 * liq - penalty.
+        assert!((r.portfolio.cash() - (-1_000.0 + 200.0 * liq - penalty)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn liquidation_price_is_visible_to_rules() {
+        let seen = RefCell::new(None);
+        let (cfg, _) = levered(vec!["A"], 200.0);
+        let rule = FnPay(|ctx: &mut Ctx| {
+            match ctx.series().len() {
+                1 => _ = ctx.buy(200.0),
+                3 => *seen.borrow_mut() = ctx.liquidation_price(ctx.ticker()),
+                _ => {}
+            }
+            pass()
+        });
+        let bars = (0..4).map(|d| flat(d, 10.0)).collect();
+        engine(cfg, rule, vec![("A", bars)]).run().unwrap();
+        let liq = seen.borrow().unwrap();
+        assert!((liq - 1_000.0 / 150.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn partial_liquidation_closes_the_largest_loser_only_as_needed() {
+        let (cfg, rule) = levered(vec!["A", "B"], 100.0);
+        let cfg = cfg.with_partial_liquidation(true);
+        // A falls to 2 (breach at 10/3), B does not move.
+        let a = vec![
+            flat(0, 10.0),
+            flat(1, 10.0),
+            test_bar(2 * DAY, 10.0, 10.0, 2.0, 3.0),
+            flat(3, 3.0),
+        ];
+        let b = (0..4).map(|d| flat(d, 10.0)).collect();
+        let r = engine(cfg, rule, vec![("A", a), ("B", b)]).run().unwrap();
+        // Closing x of A at 10/3 survives A at 2 when 1.8333 x >= 100: 55.
+        let f = r.fills.last().unwrap();
+        assert_eq!((f.ticker, f.quantity), (TickerId(0), 55.0));
+        assert!((f.price - 10.0 / 3.0).abs() < 1e-6);
+        assert_eq!(r.portfolio.position(TickerId(0)).quantity(), 45.0);
+        assert_eq!(r.portfolio.position(TickerId(1)).quantity(), 100.0);
+    }
+
+    /// Two longs of 100 at 10 on 1000 cash; day 2 dips each to 6 at the
+    /// given hours (finer bars), closing at 9. Both at 6 at once breaks the
+    /// pool, one at a time does not.
+    fn two_dips(a_hour: i64, b_hour: i64, b_low: f64) -> BacktestResult {
+        let (cfg, rule) = levered(vec!["A", "B"], 100.0);
+        let cfg = cfg.with_intrabar(Interval::H1);
+        let daily = || {
+            vec![
+                flat(0, 10.0),
+                flat(1, 10.0),
+                test_bar(2 * DAY, 10.0, 10.0, 6.0, 9.0),
+                flat(3, 9.0),
+            ]
+        };
+        let hours = |dip: i64, low: f64| -> Vec<Bar> {
+            (0..3)
+                .map(|h| {
+                    let t = 2 * DAY + h * 3_600;
+                    match h.cmp(&dip) {
+                        std::cmp::Ordering::Less => test_bar(t, 10.0, 10.0, 10.0, 10.0),
+                        std::cmp::Ordering::Equal => test_bar(t, 10.0, 10.0, low, 9.0),
+                        std::cmp::Ordering::Greater => test_bar(t, 9.0, 9.0, 9.0, 9.0),
+                    }
+                })
+                .collect()
+        };
+        let mut e = engine(cfg, rule, vec![("A", daily()), ("B", daily())]);
+        e.add_intrabar_data("A", hours(a_hour, 6.0)).unwrap();
+        e.add_intrabar_data("B", hours(b_hour, b_low)).unwrap();
+        e.run().unwrap()
+    }
+
+    #[test]
+    fn finer_bars_clear_a_worst_case_breach() {
+        // A dips at hour 0, B at hour 1: never both at 6.
+        let r = two_dips(0, 1, 6.0);
+        assert!(r.events.is_empty(), "{:?}", r.events);
+        assert_eq!(r.portfolio.position(TickerId(0)).quantity(), 100.0);
+    }
+
+    #[test]
+    fn finer_bars_place_a_real_breach() {
+        // Both dip in hour 1: breach when 150 p = 1000.
+        let r = two_dips(1, 1, 6.0);
+        assert!(matches!(
+            r.events[0],
+            Event::MarginCall {
+                resolved: true,
+                intrabar: true,
+                ..
+            }
+        ));
+        for f in &r.fills[2..] {
+            assert!((f.price - 1_000.0 / 150.0).abs() < 1e-6, "{}", f.price);
+        }
+    }
+
+    #[test]
+    fn finer_bars_that_miss_the_low_fall_back_to_the_worst_case() {
+        // B's finer bars only reach 7: they do not explain its low of 6.
+        let r = two_dips(0, 1, 7.0);
+        assert!(matches!(
+            r.events[0],
+            Event::MarginCall {
+                resolved: false,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -2214,6 +2999,177 @@ mod tests {
         // Short 1000 of value for one day at 36.525%/year = 1.0.
         assert!((r.portfolio.cash() - (2_000.0 - 1.0)).abs() < 1e-9);
         assert!((r.trades[0].pnl + 1.0).abs() < 1e-9);
+    }
+
+    // --- Futures --------------------------------------------------------------
+
+    #[cfg(feature = "futures")]
+    #[test]
+    fn futures_margin_pnl_and_liquidation() {
+        use crate::backtest::instrument::{Future, Instrument, MarginRate};
+        let es = Instrument::Future(Future::new(
+            50.0,
+            MarginRate::PerContract(12_000.0),
+            MarginRate::PerContract(11_000.0),
+        ));
+        let rule = FnPay(|ctx: &mut Ctx| {
+            if ctx.series().len() == 1 {
+                ctx.buy(1.0);
+                ctx.buy(1.0); // a second contract needs 24k: rejected
+            }
+            pass()
+        });
+        // Opens 5000, falls to 4700: 20000 - 2.5 + 50 (p - 5000) = 11000
+        // at 4820.05 (the entry fee counts).
+        let bars = vec![
+            flat(0, 5_000.0),
+            flat(1, 5_000.0),
+            test_bar(2 * DAY, 5_000.0, 5_000.0, 4_700.0, 4_750.0),
+            flat(3, 4_750.0),
+        ];
+        let mut cfg = config(vec!["ES"])
+            .with_cash(20_000.0)
+            .with_instrument("ES", es);
+        cfg.fee = Fee(FeeKind::PerUnit(2.5));
+        let r = engine(cfg, rule, vec![("ES", bars)]).run().unwrap();
+        assert_eq!(r.unfilled[0].reason, UnfilledReason::InsufficientMargin);
+        let (buy, sell) = (r.fills[0], r.fills[1]);
+        assert_eq!((buy.quantity, buy.fee), (1.0, 2.5));
+        assert!((sell.price - 4_820.05).abs() < 1e-6, "{}", sell.price);
+        // Only P&L and fees move cash: 20000 - 2.5 - 8997.5 - 2.5.
+        assert!((r.portfolio.cash() - 10_997.5).abs() < 1e-6);
+        assert!((r.trades[0].pnl + 9_002.5).abs() < 1e-6);
+    }
+
+    // --- Perpetuals -----------------------------------------------------------
+
+    #[cfg(feature = "crypto")]
+    fn perp_run(
+        perp: crate::backtest::instrument::Perpetual,
+        quantity: f64,
+        bars: Vec<Bar>,
+        funding: Option<Vec<(i64, f64)>>,
+    ) -> BacktestResult {
+        use crate::backtest::instrument::Instrument;
+        let rule = FnPay(move |ctx: &mut Ctx| {
+            if ctx.series().len() == 1 {
+                ctx.buy(quantity);
+            }
+            pass()
+        });
+        let cfg = config(vec!["BTC"])
+            .with_cash(1_000.0)
+            .with_fractional_shares(true)
+            .with_instrument("BTC", Instrument::Perpetual(perp));
+        let mut e = engine(cfg, rule, vec![("BTC", bars)]);
+        if let Some(rates) = funding {
+            e.add_funding("BTC", rates).unwrap();
+        }
+        e.run().unwrap()
+    }
+
+    #[cfg(feature = "crypto")]
+    #[test]
+    fn perpetual_leverage_limits_size() {
+        use crate::backtest::instrument::Perpetual;
+        let bars = || (0..3).map(|d| flat(d, 5_000.0)).collect::<Vec<_>>();
+        // 10x on 1000: 1 BTC (500 margin) fits, 3 (1500) do not.
+        let ok = perp_run(Perpetual::new(10.0), 1.0, bars(), None);
+        assert_eq!(ok.fills.len(), 1);
+        assert!(
+            (ok.portfolio.cash() - 1_000.0).abs() < 1e-9,
+            "no notional paid"
+        );
+        let too_big = perp_run(Perpetual::new(10.0), 3.0, bars(), None);
+        assert_eq!(
+            too_big.unfilled[0].reason,
+            UnfilledReason::InsufficientMargin
+        );
+    }
+
+    #[cfg(feature = "crypto")]
+    #[test]
+    fn isolated_perpetual_liquidates_at_its_price() {
+        use crate::backtest::instrument::Perpetual;
+        // 500 posted; 500 + (p - 5000) = 0.005 p at p = 4500 / 0.995.
+        let bars = vec![
+            flat(0, 5_000.0),
+            flat(1, 5_000.0),
+            test_bar(2 * DAY, 5_000.0, 5_000.0, 4_000.0, 4_100.0),
+            flat(3, 4_100.0),
+        ];
+        let r = perp_run(Perpetual::new(10.0).isolated(), 1.0, bars, None);
+        let liq = 4_500.0 / 0.995;
+        let f = r.fills.last().unwrap();
+        assert!((f.price - liq).abs() < 1e-6, "{}", f.price);
+        assert!((r.portfolio.cash() - (1_000.0 + liq - 5_000.0)).abs() < 1e-6);
+        assert!(
+            !r.events
+                .iter()
+                .any(|e| matches!(e, Event::MarginCall { .. }))
+        );
+    }
+
+    #[cfg(feature = "crypto")]
+    #[test]
+    fn gap_past_bankruptcy_is_covered_by_the_insurance_fund() {
+        use crate::backtest::instrument::Perpetual;
+        // Opens at 4000: a 1000 loss on a 500 margin. The fund pays 500.
+        let bars = vec![
+            flat(0, 5_000.0),
+            flat(1, 5_000.0),
+            flat(2, 4_000.0),
+            flat(3, 4_000.0),
+        ];
+        let r = perp_run(Perpetual::new(10.0).isolated(), 1.0, bars, None);
+        assert!(r.events.iter().any(
+            |e| matches!(e, Event::InsuranceFund { amount, .. } if (amount - 500.0).abs() < 1e-6)
+        ));
+        assert!((r.portfolio.cash() - 500.0).abs() < 1e-6);
+        assert!((r.trades[0].pnl + 500.0).abs() < 1e-6);
+    }
+
+    #[cfg(feature = "crypto")]
+    #[test]
+    fn cross_perpetual_account_cannot_go_negative() {
+        use crate::backtest::instrument::Perpetual;
+        // Cross 10x on 1000: opens at 3000, a 2000 loss. Equity floors at 0.
+        let bars = vec![
+            flat(0, 5_000.0),
+            flat(1, 5_000.0),
+            flat(2, 3_000.0),
+            flat(3, 3_000.0),
+        ];
+        let r = perp_run(Perpetual::new(10.0), 1.0, bars, None);
+        assert!(r.events.iter().any(
+            |e| matches!(e, Event::InsuranceFund { amount, .. } if (amount - 1_000.0).abs() < 1e-6)
+        ));
+        assert!(r.portfolio.cash().abs() < 1e-6);
+        assert!(r.equity_curve.iter().all(|p| p.equity >= -1e-6));
+    }
+
+    #[cfg(feature = "crypto")]
+    #[test]
+    fn funding_is_charged_to_longs() {
+        use crate::backtest::instrument::Perpetual;
+        let bars = || (0..4).map(|d| flat(d, 100.0)).collect::<Vec<_>>();
+        // Daily 0.1% on 100 of notional, at the slots of days 2 and 3.
+        let constant = perp_run(
+            Perpetual::new(2.0).with_funding(0.001, DAY),
+            1.0,
+            bars(),
+            None,
+        );
+        assert!((constant.portfolio.cash() - 999.8).abs() < 1e-9);
+        assert!((constant.trades[0].pnl + 0.2).abs() < 1e-9);
+        // A series replaces the constant rate: one payment of 1%.
+        let series = perp_run(
+            Perpetual::new(2.0).with_funding(0.001, DAY),
+            1.0,
+            bars(),
+            Some(vec![(2 * DAY + 3_600, 0.01)]),
+        );
+        assert!((series.portfolio.cash() - 999.0).abs() < 1e-9);
     }
 
     // --- Partial fills --------------------------------------------------------

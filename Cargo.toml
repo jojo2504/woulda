@@ -22,6 +22,11 @@ default = ["yahoo", "parallel"]
 parallel = ["dep:rayon"]
 # Fetch market data from Yahoo Finance.
 yahoo = ["dep:yahoo_finance_api"]
+# Futures contracts: multipliers, per-contract margins (Instrument::Future).
+futures = []
+# Perpetual swaps: leverage, cross/isolated margin, maintenance tiers,
+# funding, bankruptcy (Instrument::Perpetual).
+crypto = []
 
 [dev-dependencies]
 # Only the tests need a runtime; users bring their own for `fetch_data`.

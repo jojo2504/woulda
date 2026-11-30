@@ -14,6 +14,11 @@ A Rust backtesting library: what *would* a strategy have done on past data?
     force, and cancel and modify.
   - Costs: fees, slippage, and volume limits with partial fills.
   - Accounts: cash, or margin with shorts, leverage, interest, borrow fees and margin calls.
+    Liquidations fill at the liquidation price (or the open after a gap), with an optional
+    penalty and partial liquidation; finer bars can resolve what happened inside a bar.
+  - Futures (feature `futures`): multipliers, per-contract margins and fees.
+  - Perpetual swaps (feature `crypto`): leverage, cross or isolated margin, maintenance tiers,
+    funding, and losses capped at the margin (insurance fund).
   - Several currencies, plus dividends, splits and delistings.
 - **Clean data handling.** Timestamps are snapped to the bar grid, bars are validated, history
   before the start date warms up indicators, and today's unfinished bar is dropped. Yahoo

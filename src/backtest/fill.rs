@@ -30,6 +30,8 @@ pub(crate) struct Pending {
     best: f64,
     /// Quantity filled so far.
     pub filled: f64,
+    /// Sent by a margin call: the liquidation penalty applies.
+    pub liquidation: bool,
 }
 
 /// Outcome of one bar for one order.
@@ -61,6 +63,7 @@ impl Pending {
             triggered: None,
             best: reference,
             filled: 0.0,
+            liquidation: false,
         }
     }
 

@@ -76,21 +76,51 @@ impl Trade {
 /// Something the engine did on its own.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Event {
-    /// Equity fell below the maintenance margin. Every position was sent a
-    /// market order to close it on its next bar, and every open order was
-    /// cancelled.
+    /// The cross margin pool fell below its maintenance requirement. Every
+    /// open order was cancelled and positions were liquidated (each close
+    /// is an [`Event::Liquidation`]); no rule ran on this slot.
     MarginCall {
         /// Slot of the check.
         timestamp: i64,
         /// `true` if it hit during the bar: positions with a bar on this
-        /// slot were closed at once, at the bar's worst price for them
-        /// (low for longs, high for shorts). `false` if it hit at the close:
-        /// they close at the next open.
+        /// slot closed at once, at their price when the pool reached
+        /// maintenance (or at the open, if the bar opened past it).
+        /// Positions without a bar close at their next open. `false` if it
+        /// hit at the close: positions close at their next open.
         intrabar: bool,
-        /// Equity at that close.
+        /// `true` if finer bars ([`Config::with_intrabar`](crate::backtest::Config::with_intrabar))
+        /// placed the breach in time; `false` if the worst case was assumed
+        /// (every price moving from its open to its worst at once).
+        resolved: bool,
+        /// Pool equity at the breach.
         equity: f64,
-        /// Maintenance requirement at that close.
+        /// Maintenance requirement at the breach.
         requirement: f64,
+    },
+    /// A position was closed (in full or in part) by a margin call or, for
+    /// an isolated position, by its own liquidation.
+    Liquidation {
+        /// Slot of the fill.
+        timestamp: i64,
+        /// Ticker.
+        ticker: TickerId,
+        /// Quantity closed.
+        quantity: f64,
+        /// Fill price, slippage included, instrument currency.
+        price: f64,
+        /// Liquidation penalty charged, base currency (also in the fill's fee).
+        penalty: f64,
+    },
+    /// A liquidation of a perpetual filled past the bankruptcy price: the
+    /// loss beyond the margin was covered (paid into cash) by the
+    /// exchange's insurance fund.
+    InsuranceFund {
+        /// Slot of the liquidation.
+        timestamp: i64,
+        /// Ticker liquidated.
+        ticker: TickerId,
+        /// Amount covered, base currency.
+        amount: f64,
     },
     /// A dividend was paid (positive `amount`) or charged to a short
     /// (negative).

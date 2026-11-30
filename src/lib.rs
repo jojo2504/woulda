@@ -20,10 +20,7 @@
 //! [`Metrics`](metrics::Metrics) summarizes.
 //!
 //! ```ignore
-//! use woulda::backtest::{Config, Ctx, Engine, config::{DateRange, Fee, FeeKind, Warmup}};
-//! use woulda::data::Interval;
-//! use woulda::indicator::{Indicator, Source, momentum::Rsi, average::Sma};
-//! use woulda::metrics::Metrics;
+//! use woulda::prelude::*; // the traits, engine, settings and indicators
 //!
 //! // Buy 10% of equity on an RSI dip in an uptrend, while SPY is not weak.
 //! let entry = Source::Close
@@ -62,7 +59,12 @@
 //! - Fees, slippage, volume limits with partial fills, fitting orders to
 //!   the cash available ([`backtest::config`]).
 //! - Cash or margin accounts: short selling, leverage, interest, borrow
-//!   fees, margin calls during the bar and at the close.
+//!   fees. Margin calls during the bar fill at the liquidation price (or
+//!   the open after a gap), with an optional penalty, partial liquidation,
+//!   and finer bars to resolve what happened inside a bar.
+//! - Futures and perpetual swaps (features `futures` and `crypto`):
+//!   multipliers, per-contract margins, leverage, cross or isolated margin,
+//!   maintenance tiers, funding and bankruptcy ([`backtest::instrument`]).
 //! - Several currencies, converted at an exchange-rate ticker.
 //! - Dividends, splits and delistings ([`data::CorporateAction`]).
 //! - Round-trip trades and performance [`metrics`].
@@ -86,6 +88,8 @@
 //! - `yahoo` (default): download data with [`Engine::fetch_data`](backtest::Engine::fetch_data).
 //! - `parallel` (default): [`Engine::run_parallel`](backtest::Engine::run_parallel)
 //!   and [`Engine::sweep`](backtest::Engine::sweep), with rayon.
+//! - `futures`: futures contracts (`Instrument::Future`).
+//! - `crypto`: perpetual swaps (`Instrument::Perpetual`).
 
 #![warn(missing_docs)]
 
@@ -94,5 +98,6 @@ pub mod data;
 pub mod indicator;
 pub mod metrics;
 pub mod portfolio;
+pub mod prelude;
 pub mod result;
 pub mod rule;
