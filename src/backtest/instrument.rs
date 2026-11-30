@@ -22,6 +22,7 @@ use crate::portfolio::Position;
 /// Kind of a ticker.
 #[derive(Debug, Clone, PartialEq, Default)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Instrument {
     /// Shares, ETFs, spot currencies or spot crypto: the default.
     #[default]
@@ -38,6 +39,7 @@ pub enum Instrument {
 /// notional (`quantity * price * multiplier`).
 #[cfg(feature = "futures")]
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum MarginRate {
     /// Fixed amount per contract, in the instrument's currency, like the
     /// exchange's published margins (e.g. `12_000.0` for one E-mini S&P).
@@ -74,6 +76,7 @@ impl MarginRate {
 /// go negative after a gap.
 #[cfg(feature = "futures")]
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Future {
     /// Units of the underlying per contract, e.g. 50 for the E-mini S&P 500.
     pub multiplier: f64,
@@ -121,6 +124,7 @@ impl Future {
 /// Cross or isolated margin of a perpetual position.
 #[cfg(feature = "crypto")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum MarginMode {
     /// The position shares the account's margin pool.
     #[default]
@@ -134,6 +138,7 @@ pub enum MarginMode {
 /// brackets. The tier is chosen by the position's notional (base currency).
 #[cfg(feature = "crypto")]
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Tier {
     /// Largest notional of this tier (inclusive).
     pub max_notional: f64,
@@ -161,6 +166,7 @@ pub struct Tier {
 ///   fund ([`Event::InsuranceFund`](crate::result::Event::InsuranceFund)).
 #[cfg(feature = "crypto")]
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Perpetual {
     /// Leverage of new positions.
     pub leverage: f64,

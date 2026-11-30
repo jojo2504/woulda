@@ -31,6 +31,7 @@ pub type OrderId = u64;
 
 /// Direction of an order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Side {
     /// Buy.
     Buy,
@@ -41,6 +42,7 @@ pub enum Side {
 
 /// How an order's price is set.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum OrderKind {
     /// Fills at the next bar's open.
     Market,
@@ -86,6 +88,7 @@ pub enum OrderKind {
 
 /// Distance used by trailing orders.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Trail {
     /// Fixed distance in price units.
     Amount(f64),
@@ -98,6 +101,7 @@ pub enum Trail {
 /// Partial fills only happen with a volume limit. Without one, `IOC`
 /// behaves like `FOK`, and `AON` like `GTC`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TimeInForce {
     /// Expires at the end of the UTC day of its first chance to fill.
     /// With daily bars, that is one bar.
@@ -125,6 +129,7 @@ pub enum TimeInForce {
 /// cancelled. If both could fill on the same bar, the stop loss wins: the
 /// bar's path is unknown, so the worse outcome is assumed.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Bracket {
     /// Entry order.
     pub entry: Order,
@@ -136,6 +141,7 @@ pub struct Bracket {
 
 /// An order to trade one ticker.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Order {
     /// Ticker to trade.
     pub ticker: TickerId,
@@ -224,6 +230,7 @@ pub struct OpenOrder {
 
 /// A trade that happened.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Fill {
     /// Order that filled.
     pub order_id: OrderId,
@@ -246,6 +253,7 @@ pub struct Fill {
 
 /// An order that left the book without filling.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Unfilled {
     /// The order.
     pub order_id: OrderId,
@@ -261,6 +269,7 @@ pub struct Unfilled {
 
 /// Why an order left the book without filling completely.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum UnfilledReason {
     /// Bad quantity, price or offset, unknown ticker, or a reference ticker.
     /// Never entered the book.

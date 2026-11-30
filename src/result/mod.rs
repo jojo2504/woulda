@@ -7,6 +7,7 @@ use crate::portfolio::Portfolio;
 
 /// State of the account at the close of one slot.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EquityPoint {
     /// Slot, UTC seconds.
     pub timestamp: i64,
@@ -21,6 +22,7 @@ pub struct EquityPoint {
 
 /// Long or short.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Direction {
     /// Bought first, sold to close.
     Long,
@@ -31,6 +33,7 @@ pub enum Direction {
 /// One round trip: from a flat position to flat again. A fill that flips a
 /// position from long to short closes one trade and opens the next.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Trade {
     /// Ticker traded.
     pub ticker: TickerId,
@@ -75,6 +78,7 @@ impl Trade {
 
 /// Something the engine did on its own.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Event {
     /// The cross margin pool fell below its maintenance requirement. Every
     /// open order was cancelled and positions were liquidated (each close
@@ -166,8 +170,10 @@ pub enum Event {
 
 /// A bar dropped under [`DataPolicy::Lenient`](crate::backtest::config::DataPolicy::Lenient).
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DataWarning {
     /// Ticker of the bar.
+    #[cfg_attr(feature = "serde", serde(with = "crate::serde_util::interned"))]
     pub ticker: Ticker,
     /// Slot of the bar.
     pub timestamp: i64,
@@ -177,6 +183,7 @@ pub struct DataWarning {
 
 /// Everything a run produced.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BacktestResult {
     /// Account state at the close of every slot from the start date on.
     /// Warm-up slots are not included.

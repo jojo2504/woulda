@@ -41,6 +41,7 @@ pub fn intern(name: &str) -> &'static str {
 /// and [`View::ticker_id`](crate::backtest::View::ticker_id)).
 /// Tickers are always processed in this order, so runs are reproducible.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TickerId(pub(crate) usize);
 
 impl TickerId {
@@ -72,10 +73,13 @@ impl TickerId {
 /// ).unwrap();
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DateRange {
     /// First instant included in the backtest.
+    #[cfg_attr(feature = "serde", serde(with = "time::serde::rfc3339"))]
     pub start: OffsetDateTime,
     /// First instant excluded from the backtest.
+    #[cfg_attr(feature = "serde", serde(with = "time::serde::rfc3339"))]
     pub end: OffsetDateTime,
 }
 
@@ -106,6 +110,7 @@ impl DateRange {
 
 /// How a trade's fee is computed from its notional (`price * quantity`).
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum FeeKind {
     /// Constant fee per trade, like Trade Republic.
     Constant(f64),
@@ -127,6 +132,7 @@ pub enum FeeKind {
 
 /// Trading fees.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Fee(pub FeeKind);
 
 impl Fee {
@@ -162,6 +168,7 @@ pub const DEFAULT_CASH: f64 = 10_000.0;
 /// and [`View::series`](crate::backtest::View::series), but no order fills and
 /// no rule runs on them, and they are not in the equity curve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Warmup {
     /// No history before the start date.
     #[default]
@@ -175,6 +182,7 @@ pub enum Warmup {
 
 /// What to do with bad bars (see [`DataIssue`](crate::data::DataIssue)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum DataPolicy {
     /// Refuse to run: the first bad bar is a [`SetupError`](crate::backtest::errors::SetupError).
     #[default]
@@ -189,6 +197,7 @@ pub enum DataPolicy {
 /// Margin account settings. Without them the account is cash only: long
 /// positions, paid in full.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Margin {
     /// Equity needed to add exposure, as a fraction of the gross exposure
     /// after the trade: `0.5` allows 2x leverage.
@@ -229,6 +238,7 @@ impl Margin {
 /// What happens when margin runs out. See
 /// [`Config::with_liquidation_penalty`] and [`Config::with_partial_liquidation`].
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Liquidation {
     /// Fraction of the closed notional charged on top of the fee.
     pub penalty: f64,
@@ -239,18 +249,23 @@ pub struct Liquidation {
 
 /// Backtest settings.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Config {
     /// Every ticker: traded ones first, then references, in id order.
+    #[cfg_attr(feature = "serde", serde(with = "crate::serde_util::interned_vec"))]
     pub(crate) ticker: Vec<Ticker>,
     /// Whether each ticker is data only.
     pub(crate) reference: Vec<bool>,
     /// Currency each ticker trades in.
+    #[cfg_attr(feature = "serde", serde(with = "crate::serde_util::interned_vec"))]
     pub(crate) currency: Vec<Currency>,
     /// Local time of each ticker's exchange: UTC + this many seconds.
     pub(crate) session_offset: Vec<i64>,
     /// Currency of the cash account.
+    #[cfg_attr(feature = "serde", serde(with = "crate::serde_util::interned"))]
     pub(crate) base_currency: Currency,
     /// Ticker quoting each foreign currency in the base currency.
+    #[cfg_attr(feature = "serde", serde(with = "crate::serde_util::interned_pairs"))]
     pub(crate) fx: Vec<(Currency, Ticker)>,
     /// Fraction of the converted amount paid on every foreign trade.
     pub(crate) fx_fee: f64,
@@ -276,6 +291,7 @@ pub struct Config {
     pub(crate) fractional: bool,
     pub(crate) fit_to_cash: bool,
     /// Current time for dropping unfinished bars. `None` reads the clock.
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) now: Option<i64>,
 }
 

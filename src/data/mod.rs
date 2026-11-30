@@ -20,6 +20,7 @@ use thiserror::Error;
 
 /// Duration of one bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Interval {
     /// 1 minute.
     M1,
@@ -84,6 +85,7 @@ impl Interval {
 
 /// Why a bar was rejected before a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum DataIssue {
     /// Two bars of one ticker fall in the same slot after snapping.
     #[error("two bars in the same slot")]

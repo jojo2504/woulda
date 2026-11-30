@@ -15,6 +15,7 @@ const SECONDS_PER_DAY: f64 = 86_400.0;
 
 /// Summary statistics of one backtest run.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Metrics {
     /// First equity value of the curve. 0.0 if the curve is empty.
     pub start_equity: f64,

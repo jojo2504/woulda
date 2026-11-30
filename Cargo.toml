@@ -12,6 +12,7 @@ repository = "https://github.com/jojo2504/woulda"
 
 [dependencies]
 rayon = { version = "1", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
 thiserror = "2.0.21"
 time = { version = "0.3.55", features = ["macros"] }
 yahoo_finance_api = { version = "5.0.0", optional = true }
@@ -27,11 +28,14 @@ futures = []
 # Perpetual swaps: leverage, cross/isolated margin, maintenance tiers,
 # funding, bankruptcy (Instrument::Perpetual).
 crypto = []
+# Serialize and Deserialize on settings, results and metrics.
+serde = ["dep:serde", "time/serde-well-known"]
 
 [dev-dependencies]
 # Only the tests need a runtime; users bring their own for `fetch_data`.
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
 criterion = "0.7"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 
 [[example]]
 name = "quickstart"

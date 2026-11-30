@@ -12,6 +12,7 @@ pub(crate) const DUST: f64 = 1e-9;
 /// [`market_value`](Self::market_value) is the unrealized P&L plus any
 /// isolated margin.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Position {
     quantity: f64,
     avg_price: f64,
@@ -227,6 +228,7 @@ impl Position {
 
 /// Cash (in the base currency) and one position per ticker.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Portfolio {
     cash: f64,
     positions: Vec<Position>,

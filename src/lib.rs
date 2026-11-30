@@ -90,6 +90,9 @@
 //!   and [`Engine::sweep`](backtest::Engine::sweep), with rayon.
 //! - `futures`: futures contracts (`Instrument::Future`).
 //! - `crypto`: perpetual swaps (`Instrument::Perpetual`).
+//! - `serde`: `Serialize` and `Deserialize` on [`Config`](backtest::Config),
+//!   [`BacktestResult`](result::BacktestResult), [`Metrics`](metrics::Metrics)
+//!   and every type they hold. Dates are RFC 3339 strings.
 
 #![warn(missing_docs)]
 
@@ -101,3 +104,5 @@ pub mod portfolio;
 pub mod prelude;
 pub mod result;
 pub mod rule;
+#[cfg(feature = "serde")]
+mod serde_util;
