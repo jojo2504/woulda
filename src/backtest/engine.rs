@@ -2615,6 +2615,30 @@ mod tests {
     }
 
     #[test]
+    fn over_keeps_earlier_bars_as_warmup_and_never_loads_later_ones() {
+        use crate::indicator::{Indicator, Source, average::Sma};
+        let at = |d: i64| OffsetDateTime::from_unix_timestamp(d * DAY).unwrap();
+        let calls = RefCell::new(Vec::new());
+        let rule = Source::Close
+            .above(Sma::new(3))
+            .then(FnPay(|ctx: &mut Ctx| {
+                calls
+                    .borrow_mut()
+                    .push((ctx.timestamp() / DAY, ctx.series().len()));
+                pass()
+            }));
+        let bars = (0..10).map(|d| flat(d, 1.0 + d as f64)).collect();
+        let cfg = config(vec!["A"])
+            .over(DateRange::new(at(0), at(10)).unwrap())
+            .over(DateRange::new(at(6), at(8)).unwrap());
+        assert_eq!(cfg.date_range(), DateRange::new(at(6), at(8)).unwrap());
+        let r = engine(cfg, rule, vec![("A", bars)]).run().unwrap();
+        // Day 6 sees the 6 earlier bars plus itself; days 8-9 are never loaded.
+        assert_eq!(*calls.borrow(), vec![(6, 7), (7, 8)]);
+        assert_eq!(r.equity_curve.len(), 2);
+    }
+
+    #[test]
     fn unfinished_bar_is_not_simulated() {
         let mut cfg = config(vec!["A"]);
         cfg.now = Some(2 * DAY + 3_600); // day 2 is still trading

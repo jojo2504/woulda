@@ -605,6 +605,31 @@ impl Config {
         self
     }
 
+    /// Dates the backtest trades on.
+    pub fn date_range(&self) -> DateRange {
+        self.date_range
+    }
+
+    /// Trades on `range` instead, and keeps every bar this config already
+    /// loads before it as warm-up: indicators enter `range` with the same
+    /// history they would have had in one long run, while orders and the
+    /// equity curve only cover `range`. Useful to run one strategy on
+    /// consecutive windows of the same data.
+    ///
+    /// Bars after `range.end` are never loaded, so a run on an early range
+    /// cannot see later data.
+    pub fn over(mut self, range: DateRange) -> Self {
+        let load_start = self.load_start();
+        let history = range.start.unix_timestamp().saturating_sub(load_start);
+        self.warmup = if history > 0 {
+            Warmup::Duration(time::Duration::seconds(history))
+        } else {
+            Warmup::None
+        };
+        self.date_range = range;
+        self
+    }
+
     /// Whether `other` loads and prepares the same data as `self`: same
     /// tickers, references, currencies, exchange rates, session offsets,
     /// date range, interval, warm-up, data policy and intrabar interval.
@@ -635,7 +660,6 @@ impl Config {
     }
 
     /// First instant of data to load: the start date minus the warm-up.
-    #[cfg_attr(not(feature = "yahoo"), allow(dead_code))]
     pub(crate) fn load_start(&self) -> i64 {
         let start = self.date_range.start.unix_timestamp();
         match self.warmup {
