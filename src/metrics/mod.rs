@@ -65,6 +65,58 @@ pub struct Metrics {
     pub avg_trade_return: f64,
     /// Mean holding time of closed trades in seconds. 0.0 if there are none.
     pub avg_holding: f64,
+    /// CAGR over maximum drawdown. 0.0 if there was no drawdown.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub calmar: f64,
+    /// Mean `return_pct` of winning closed trades over the absolute mean
+    /// `return_pct` of losing ones. 0.0 without a winner or without a loser.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub payoff_ratio: f64,
+    /// Mean pnl per closed trade, base currency: `win_rate * average win -
+    /// loss rate * average loss`, with break-even trades counted in neither.
+    /// 0.0 if there are no closed trades.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub expectancy: f64,
+    /// System Quality Number (Van Tharp): `sqrt(min(trades, 100))` times
+    /// the mean over the sample standard deviation of closed trades'
+    /// `return_pct`. The cap at 100 trades keeps it from growing with the
+    /// sample alone. 0.0 with fewer than two closed trades or no spread.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub sqn: f64,
+    /// Longest run of winning closed trades, in exit order. A break-even
+    /// trade ends a run.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub max_consecutive_wins: usize,
+    /// Longest run of losing closed trades, in exit order. A break-even
+    /// trade ends a run.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub max_consecutive_losses: usize,
+    /// Mean depth of the drawdowns, as a fraction in `[0, 1]`: one value per
+    /// episode from a peak until equity regains it (or the last point),
+    /// the deepest fall of that episode. 0.0 if there was no drawdown.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub avg_drawdown: f64,
+    /// Mean length in seconds of the same episodes. 0.0 if there was no
+    /// drawdown.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub avg_drawdown_duration: f64,
+    /// Historical value at risk at 95%: the loss of the worst 5% period
+    /// return (the `ceil(0.05 n)`-th smallest), as a positive fraction of
+    /// equity, per period (bar) of the curve. 0.0 if that return is not a
+    /// loss or there are no returns.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub var_95: f64,
+    /// Conditional value at risk at 95% (expected shortfall): the mean loss
+    /// of the same worst 5% of period returns, as a positive fraction.
+    /// 0.0 if their mean is not a loss or there are no returns.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub cvar_95: f64,
+    /// [`var_95`](Self::var_95) at 99%.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub var_99: f64,
+    /// [`cvar_95`](Self::cvar_95) at 99%.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub cvar_99: f64,
 }
 
 impl Metrics {
@@ -155,15 +207,21 @@ impl Metrics {
         // `drawdown_from` is the peak time of the drawdown in progress.
         let mut peak: Option<(f64, i64)> = None;
         let mut drawdown_from: Option<i64> = None;
+        // `episode_depth` is the deepest fall of the drawdown in progress;
+        // `episodes` holds (depth, duration) of every drawdown.
         let mut max_drawdown = 0.0_f64;
         let mut max_drawdown_duration = 0_i64;
+        let mut episode_depth = 0.0_f64;
+        let mut episodes: Vec<(f64, i64)> = Vec::new();
 
         for point in curve {
             let (peak_equity, peak_time) = peak.unwrap_or((point.equity, point.timestamp));
             if point.equity >= peak_equity {
                 if let Some(start) = drawdown_from.take() {
-                    max_drawdown_duration =
-                        max_drawdown_duration.max(point.timestamp.saturating_sub(start));
+                    let duration = point.timestamp.saturating_sub(start);
+                    max_drawdown_duration = max_drawdown_duration.max(duration);
+                    episodes.push((episode_depth, duration));
+                    episode_depth = 0.0;
                 }
                 peak = Some((point.equity, point.timestamp));
             } else {
@@ -172,15 +230,37 @@ impl Metrics {
                     if drawdown_from.is_none() {
                         drawdown_from = Some(peak_time);
                     }
-                    let fall = (peak_equity - point.equity) / peak_equity;
-                    max_drawdown = max_drawdown.max(fall.min(1.0));
+                    let fall = ((peak_equity - point.equity) / peak_equity).min(1.0);
+                    max_drawdown = max_drawdown.max(fall);
+                    episode_depth = episode_depth.max(fall);
                 }
             }
         }
 
         if let (Some(start), Some(last)) = (drawdown_from, curve.last()) {
-            max_drawdown_duration = max_drawdown_duration.max(last.timestamp.saturating_sub(start));
+            let duration = last.timestamp.saturating_sub(start);
+            max_drawdown_duration = max_drawdown_duration.max(duration);
+            episodes.push((episode_depth, duration));
         }
+
+        let (avg_drawdown, avg_drawdown_duration) = if episodes.is_empty() {
+            (0.0, 0.0)
+        } else {
+            let k = episodes.len() as f64;
+            (
+                episodes.iter().map(|e| e.0).sum::<f64>() / k,
+                episodes.iter().map(|e| e.1 as f64).sum::<f64>() / k,
+            )
+        };
+
+        let calmar = if max_drawdown > 0.0 {
+            cagr / max_drawdown
+        } else {
+            0.0
+        };
+
+        let (var_95, cvar_95) = tail_risk(&returns, 0.95);
+        let (var_99, cvar_99) = tail_risk(&returns, 0.99);
 
         let (exposure_sum, exposure_count) = curve
             .iter()
@@ -228,6 +308,57 @@ impl Metrics {
             0.0
         };
 
+        let trade_returns: Vec<f64> = closed.iter().map(|t| t.return_pct()).collect();
+        let mean_of = |xs: &mut dyn Iterator<Item = f64>| {
+            let (sum, k) = xs.fold((0.0, 0_usize), |(s, k), x| (s + x, k + 1));
+            (k > 0).then(|| sum / k as f64)
+        };
+        let avg_win = mean_of(&mut trade_returns.iter().copied().filter(|r| *r > 0.0));
+        let avg_loss = mean_of(&mut trade_returns.iter().copied().filter(|r| *r < 0.0));
+        let payoff_ratio = match (avg_win, avg_loss) {
+            (Some(w), Some(l)) if l < 0.0 => w / l.abs(),
+            _ => 0.0,
+        };
+
+        let expectancy = if trade_count > 0 {
+            closed.iter().map(|t| t.pnl).sum::<f64>() / count
+        } else {
+            0.0
+        };
+
+        let sqn = if trade_count >= 2 {
+            let mean = avg_trade_return;
+            let var = trade_returns.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / (count - 1.0);
+            let sd = var.sqrt();
+            if sd > 0.0 {
+                (count.min(100.0)).sqrt() * mean / sd
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+        // Streaks in exit order; ties keep the trade order.
+        let mut by_exit: Vec<_> = closed.iter().map(|t| (t.exit_time, t.pnl)).collect();
+        by_exit.sort_by_key(|(exit, _)| *exit);
+        let (mut wins_run, mut losses_run) = (0_usize, 0_usize);
+        let (mut max_consecutive_wins, mut max_consecutive_losses) = (0_usize, 0_usize);
+        for (_, pnl) in by_exit {
+            if pnl > 0.0 {
+                wins_run += 1;
+                losses_run = 0;
+            } else if pnl < 0.0 {
+                losses_run += 1;
+                wins_run = 0;
+            } else {
+                wins_run = 0;
+                losses_run = 0;
+            }
+            max_consecutive_wins = max_consecutive_wins.max(wins_run);
+            max_consecutive_losses = max_consecutive_losses.max(losses_run);
+        }
+
         let durations: Vec<f64> = closed
             .iter()
             .filter_map(|t| t.duration())
@@ -257,8 +388,39 @@ impl Metrics {
             profit_factor: finite_or_zero(profit_factor),
             avg_trade_return: finite_or_zero(avg_trade_return),
             avg_holding: finite_or_zero(avg_holding),
+            calmar: finite_or_zero(calmar),
+            payoff_ratio: finite_or_zero(payoff_ratio),
+            expectancy: finite_or_zero(expectancy),
+            sqn: finite_or_zero(sqn),
+            max_consecutive_wins,
+            max_consecutive_losses,
+            avg_drawdown: finite_or_zero(avg_drawdown),
+            avg_drawdown_duration: finite_or_zero(avg_drawdown_duration),
+            var_95: finite_or_zero(var_95),
+            cvar_95: finite_or_zero(cvar_95),
+            var_99: finite_or_zero(var_99),
+            cvar_99: finite_or_zero(cvar_99),
         }
     }
+}
+
+/// Historical value at risk and expected shortfall of `returns` at
+/// `level` (e.g. 0.95): the `ceil((1 - level) n)`-th smallest return (at
+/// least the smallest) and the mean of the returns up to it, both as
+/// positive losses, 0.0 where they are not losses.
+fn tail_risk(returns: &[f64], level: f64) -> (f64, f64) {
+    if returns.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mut sorted = returns.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let n = sorted.len() as f64;
+    // The tail share is computed in floating point: (1 - 0.95) * 20 is
+    // 1.0000000000000009, which must count as one return, not two.
+    let k = (((1.0 - level) * n - 1e-9).ceil() as usize).clamp(1, sorted.len());
+    let var = (-sorted[k - 1]).max(0.0);
+    let cvar = (-(sorted[..k].iter().sum::<f64>() / k as f64)).max(0.0);
+    (var, cvar)
 }
 
 /// Replaces a NaN or infinite value with 0.0.
@@ -304,10 +466,41 @@ impl fmt::Display for Metrics {
             "  Avg trade return:    {:>13.2}%",
             self.avg_trade_return * 100.0
         )?;
-        write!(
+        writeln!(
             f,
             "  Avg holding:         {:>11.1} days",
             self.avg_holding / SECONDS_PER_DAY
+        )?;
+        writeln!(f, "  Calmar:              {:>14.2}", self.calmar)?;
+        writeln!(f, "  Payoff ratio:        {:>14.2}", self.payoff_ratio)?;
+        writeln!(f, "  Expectancy:          {:>14.2}", self.expectancy)?;
+        writeln!(f, "  SQN:                 {:>14.2}", self.sqn)?;
+        writeln!(
+            f,
+            "  Max streak (W / L):  {:>8} / {:<4}",
+            self.max_consecutive_wins, self.max_consecutive_losses
+        )?;
+        writeln!(
+            f,
+            "  Avg drawdown:        {:>13.2}%",
+            self.avg_drawdown * 100.0
+        )?;
+        writeln!(
+            f,
+            "  Avg drawdown length: {:>11.1} days",
+            self.avg_drawdown_duration / SECONDS_PER_DAY
+        )?;
+        writeln!(
+            f,
+            "  VaR / CVaR 95%:      {:>6.2}% / {:.2}%",
+            self.var_95 * 100.0,
+            self.cvar_95 * 100.0
+        )?;
+        write!(
+            f,
+            "  VaR / CVaR 99%:      {:>6.2}% / {:.2}%",
+            self.var_99 * 100.0,
+            self.cvar_99 * 100.0
         )
     }
 }
@@ -380,6 +573,18 @@ mod tests {
         assert_eq!(m.profit_factor, 0.0);
         assert_eq!(m.avg_trade_return, 0.0);
         assert_eq!(m.avg_holding, 0.0);
+        assert_eq!(m.calmar, 0.0);
+        assert_eq!(m.payoff_ratio, 0.0);
+        assert_eq!(m.expectancy, 0.0);
+        assert_eq!(m.sqn, 0.0);
+        assert_eq!(m.max_consecutive_wins, 0);
+        assert_eq!(m.max_consecutive_losses, 0);
+        assert_eq!(m.avg_drawdown, 0.0);
+        assert_eq!(m.avg_drawdown_duration, 0.0);
+        assert_eq!(m.var_95, 0.0);
+        assert_eq!(m.cvar_95, 0.0);
+        assert_eq!(m.var_99, 0.0);
+        assert_eq!(m.cvar_99, 0.0);
     }
 
     #[test]
@@ -523,12 +728,164 @@ mod tests {
         assert_close(m.max_drawdown, 1.0);
     }
 
+    /// Curve 100, 110, 99, 88, 110, 100 (daily). Two episodes: day 1 to day 4
+    /// (depth 22 / 110 = 0.2, 3 days), then day 4 to day 5 (depth 10 / 110 =
+    /// 1/11, unrecovered, 1 day).
+    #[test]
+    fn drawdown_episodes_are_averaged() {
+        let m = Metrics::compute(&daily(&[100.0, 110.0, 99.0, 88.0, 110.0, 100.0]), 0.0);
+
+        assert_close(m.max_drawdown, 0.2);
+        assert_eq!(m.max_drawdown_duration, 3 * DAY);
+        assert_close(m.avg_drawdown, (0.2 + 1.0 / 11.0) / 2.0);
+        // (3 + 1) days / 2 episodes.
+        assert_close(m.avg_drawdown_duration, 2.0 * DAY as f64);
+
+        // End equity equals start equity, so CAGR is 0 and so is Calmar.
+        assert_close(m.cagr, 0.0);
+        assert_close(m.calmar, m.cagr / m.max_drawdown);
+    }
+
+    #[test]
+    fn calmar_is_zero_without_drawdown() {
+        // 100, 110, 121: rising, so CAGR is positive but there is no drawdown.
+        let m = Metrics::compute(&daily(&[100.0, 110.0, 121.0]), 0.0);
+        assert!(m.cagr > 0.0);
+        assert_eq!(m.max_drawdown, 0.0);
+        assert_eq!(m.calmar, 0.0);
+        assert_eq!(m.avg_drawdown, 0.0);
+        assert_eq!(m.avg_drawdown_duration, 0.0);
+    }
+
+    /// Closed trades in exit order, with return_pct in brackets:
+    /// day 1 win 10 / 100 [0.10], day 2 win 4 / 40 [0.10], day 3 loss -5 / 100
+    /// [-0.05], day 4 loss -2 / 50 [-0.04], day 5 break-even 0 / 100 [0],
+    /// day 6 win 20 / 200 [0.10], day 7 loss -8 / 80 [-0.10].
+    /// The vec is shuffled and holds an open trade that must be ignored.
+    #[test]
+    fn trade_ratios_and_streaks_follow_exit_order() {
+        let result = BacktestResult {
+            trades: vec![
+                trade(0, Some(6 * DAY), 20.0, 200.0),
+                trade(0, Some(3 * DAY), -5.0, 100.0),
+                trade(0, Some(7 * DAY), -8.0, 80.0),
+                trade(0, Some(DAY), 10.0, 100.0),
+                trade(0, Some(5 * DAY), 0.0, 100.0),
+                trade(0, Some(2 * DAY), 4.0, 40.0),
+                trade(0, Some(4 * DAY), -2.0, 50.0),
+                trade(0, None, 1000.0, 10.0),
+            ],
+            ..Default::default()
+        };
+        let m = Metrics::compute(&result, 0.0);
+
+        assert_eq!(m.trades, 7);
+        // Break-even is neither a win nor a loss in the win rate.
+        assert_close(m.win_rate, 3.0 / 7.0);
+        // Gross profit 10 + 4 + 20 = 34, gross loss 5 + 2 + 8 = 15.
+        assert_close(m.profit_factor, 34.0 / 15.0);
+        // Average win return 0.10, average loss return (-0.05 - 0.10 - 0.04) / 3
+        // = -0.19 / 3: payoff = 0.10 / (0.19 / 3) = 30 / 19.
+        assert_close(m.payoff_ratio, 30.0 / 19.0);
+        // Net pnl 19 over 7 trades. The open trade's 1000 is not in it.
+        assert_close(m.expectancy, 19.0 / 7.0);
+        // Returns sum to 0.11, sum of squares 0.0441. Sample variance
+        // (0.0441 - 0.11^2 / 7) / 6 = 1483 / 210000, so
+        // sqn = sqrt(7) * (0.11 / 7) / sqrt(1483 / 210000)
+        //     = 0.11 / sqrt(7 * 1483 / 210000).
+        assert_close(m.sqn, 0.11 / (7.0 * 1483.0 / 210_000.0_f64).sqrt());
+        // Exit order: W W L L BE W L. The break-even ends the loss run that
+        // would otherwise be 3 long, and the vec order would give 1 win run.
+        assert_eq!(m.max_consecutive_wins, 2);
+        assert_eq!(m.max_consecutive_losses, 2);
+    }
+
+    #[test]
+    fn payoff_ratio_is_zero_without_losers() {
+        let result = BacktestResult {
+            trades: vec![
+                trade(0, Some(DAY), 5.0, 50.0),
+                trade(0, Some(2 * DAY), 3.0, 30.0),
+            ],
+            ..Default::default()
+        };
+        let m = Metrics::compute(&result, 0.0);
+        assert_eq!(m.payoff_ratio, 0.0);
+        // (5 + 3) / 2.
+        assert_close(m.expectancy, 4.0);
+    }
+
+    #[test]
+    fn sqn_is_zero_with_one_trade() {
+        let result = BacktestResult {
+            trades: vec![trade(0, Some(DAY), 5.0, 50.0)],
+            ..Default::default()
+        };
+        let m = Metrics::compute(&result, 0.0);
+        assert_eq!(m.trades, 1);
+        assert_eq!(m.sqn, 0.0);
+    }
+
+    /// Equity starting at 100, compounded by `returns`, one point per period.
+    fn curve_from_returns(returns: &[f64]) -> BacktestResult {
+        let mut equity = 100.0;
+        let mut values = vec![equity];
+        for r in returns {
+            equity *= 1.0 + r;
+            values.push(equity);
+        }
+        daily(&values)
+    }
+
+    /// 20 period returns. Sorted, the smallest is -0.10 and the second -0.06.
+    /// With n = 20: 95% has k = ceil(0.05 * 20) = 1, so VaR = CVaR = 0.10.
+    /// 99% has k = ceil(0.2) = 1, so VaR = CVaR = 0.10.
+    #[test]
+    fn tail_risk_with_twenty_periods() {
+        let returns = [
+            0.02, -0.03, 0.01, -0.10, 0.04, 0.03, -0.01, 0.05, 0.02, -0.06, 0.01, 0.03, -0.02,
+            0.04, 0.02, 0.01, -0.04, 0.03, 0.02, 0.01,
+        ];
+        let m = Metrics::compute(&curve_from_returns(&returns), 0.0);
+        assert_close(m.var_95, 0.10);
+        assert_close(m.cvar_95, 0.10);
+        assert_close(m.var_99, 0.10);
+        assert_close(m.cvar_99, 0.10);
+    }
+
+    /// 40 period returns: 0.01 each, except -0.08 and -0.12. Sorted, the two
+    /// smallest are -0.12 and -0.08. With n = 40: 95% has k = ceil(0.05 * 40)
+    /// = 2, so VaR = 0.08 and CVaR = (0.12 + 0.08) / 2 = 0.10.
+    /// 99% has k = ceil(0.4) = 1, so VaR = CVaR = 0.12.
+    #[test]
+    fn tail_risk_with_forty_periods() {
+        let mut returns = vec![0.01; 40];
+        returns[7] = -0.08;
+        returns[23] = -0.12;
+        let m = Metrics::compute(&curve_from_returns(&returns), 0.0);
+        assert_close(m.var_95, 0.08);
+        assert_close(m.cvar_95, 0.10);
+        assert_close(m.var_99, 0.12);
+        assert_close(m.cvar_99, 0.12);
+    }
+
+    #[test]
+    fn tail_risk_is_zero_when_every_return_is_a_gain() {
+        let m = Metrics::compute(&curve_from_returns(&[0.01; 20]), 0.0);
+        assert_eq!(m.var_95, 0.0);
+        assert_eq!(m.cvar_95, 0.0);
+        assert_eq!(m.var_99, 0.0);
+        assert_eq!(m.cvar_99, 0.0);
+    }
+
     #[test]
     fn display_does_not_panic() {
         let m = Metrics::compute(&daily(&[100.0, 110.0, 99.0, 88.0, 110.0]), 0.03);
         let text = format!("{m}");
         assert!(text.contains("Total return"));
         assert!(text.contains("Max drawdown length"));
+        assert!(text.contains("Calmar"));
+        assert!(text.contains("VaR / CVaR 95%"));
         let empty = format!("{}", Metrics::compute(&BacktestResult::default(), 0.0));
         assert!(empty.contains("Sharpe"));
     }
