@@ -40,6 +40,9 @@
 
 use std::ops::ControlFlow;
 
+pub mod history;
+pub mod session;
+
 use crate::backtest::config::Ticker;
 use crate::backtest::ctx::{Ctx, View};
 use crate::indicator::Series;
@@ -142,6 +145,43 @@ pub trait Rule {
         Self: Sized,
     {
         Not { inner: self }
+    }
+
+    /// Holds when this rule held on each of the last `bars` bars, this one
+    /// included. See [`history::HeldFor`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bars` is 0.
+    fn held_for(self, bars: usize) -> history::HeldFor<Self>
+    where
+        Self: Sized,
+    {
+        assert!(bars > 0, "held_for needs at least 1 bar");
+        history::HeldFor { inner: self, bars }
+    }
+
+    /// Holds when this rule held on at least one of the last `bars` bars,
+    /// this one included. See [`history::Within`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bars` is 0.
+    fn within(self, bars: usize) -> history::Within<Self>
+    where
+        Self: Sized,
+    {
+        assert!(bars > 0, "within needs at least 1 bar");
+        history::Within { inner: self, bars }
+    }
+
+    /// Holds from a bar where this rule holds until a bar where `reset`
+    /// holds (reset wins ties). See [`history::Latch`].
+    fn latch<R: Rule>(self, reset: R) -> history::Latch<Self, R>
+    where
+        Self: Sized,
+    {
+        history::Latch { set: self, reset }
     }
 
     /// Runs `payable` on the bars where this rule holds; elsewhere nothing

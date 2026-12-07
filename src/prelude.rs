@@ -41,12 +41,14 @@ pub use crate::backtest::order::{
     Unfilled, UnfilledReason,
 };
 pub use crate::backtest::{Config, Ctx, Engine, PreparedData, View, errors::SetupError};
+pub use crate::calendar::{Calendar, Hours, Session};
 pub use crate::data::{Bar, BarData, CorporateAction, CorporateActionKind, Interval};
 pub use crate::indicator::{
-    Bands, Column, Indicator, Series, Source, average::*, momentum::*, price::*, trend::*,
-    volatility::*, volume::*,
+    Bands, Column, Indicator, Series, Source, average::*, calendar::*, momentum::*, price::*,
+    session::*, transform::*, trend::*, volatility::*, volume::*,
 };
 pub use crate::metrics::Metrics;
 pub use crate::portfolio::{Portfolio, Position};
 pub use crate::result::{BacktestResult, Direction, EquityPoint, Event, Trade};
+pub use crate::rule::session::{FlatBefore, FlatTime, InSession};
 pub use crate::rule::{Payable, Rule, State, Stop};
