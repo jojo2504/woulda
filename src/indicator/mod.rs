@@ -42,9 +42,12 @@
 //! reads its value in O(1). Use a [`Column`] in your own rules the same way.
 
 pub mod average;
+pub mod calendar;
 pub mod momentum;
 pub mod price;
+pub mod session;
 pub mod signal;
+pub mod transform;
 pub mod trend;
 pub mod volatility;
 pub mod volume;
@@ -449,6 +452,77 @@ pub trait Indicator {
         Self: Sized + Indicator<Output = f64>,
     {
         self.times(factor)
+    }
+
+    /// This indicator `bars` bars ago, e.g. yesterday's high
+    /// `Source::High.shift(1)`. See [`transform::Shift`].
+    fn shift(self, bars: usize) -> transform::Shift<Self>
+    where
+        Self: Sized + Indicator<Output = f64>,
+    {
+        transform::Shift::new(self, bars)
+    }
+
+    /// Highest value over the last `period` bars, this one included.
+    /// See [`transform::Rolling`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `period` is 0.
+    fn highest(self, period: usize) -> transform::Rolling<Self>
+    where
+        Self: Sized + Indicator<Output = f64>,
+    {
+        transform::Rolling::new(self, period, transform::Window::Highest)
+    }
+
+    /// Lowest value over the last `period` bars, this one included.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `period` is 0.
+    fn lowest(self, period: usize) -> transform::Rolling<Self>
+    where
+        Self: Sized + Indicator<Output = f64>,
+    {
+        transform::Rolling::new(self, period, transform::Window::Lowest)
+    }
+
+    /// Sum over the last `period` bars, this one included.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `period` is 0.
+    fn sum(self, period: usize) -> transform::Rolling<Self>
+    where
+        Self: Sized + Indicator<Output = f64>,
+    {
+        transform::Rolling::new(self, period, transform::Window::Sum)
+    }
+
+    /// A unary function of this indicator: absolute value, logarithm,
+    /// square root or sign. See [`transform::UnaryOp`].
+    fn apply(self, op: transform::UnaryOp) -> transform::Unary<Self>
+    where
+        Self: Sized + Indicator<Output = f64>,
+    {
+        transform::Unary::new(self, op)
+    }
+
+    /// The smaller of this and `other` on each bar.
+    fn min_with<B: Indicator<Output = f64>>(self, other: B) -> transform::Pair<Self, B>
+    where
+        Self: Sized + Indicator<Output = f64>,
+    {
+        transform::Pair::new(self, other, transform::PairOp::Min)
+    }
+
+    /// The larger of this and `other` on each bar.
+    fn max_with<B: Indicator<Output = f64>>(self, other: B) -> transform::Pair<Self, B>
+    where
+        Self: Sized + Indicator<Output = f64>,
+    {
+        transform::Pair::new(self, other, transform::PairOp::Max)
     }
 
     /// Rule: passes while `self > other`.

@@ -97,6 +97,7 @@
 #![warn(missing_docs)]
 
 pub mod backtest;
+pub mod calendar;
 pub mod data;
 pub mod indicator;
 pub mod metrics;

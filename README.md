@@ -9,6 +9,15 @@ A Rust backtesting library: what *would* a strategy have done on past data?
   `momentum` (RSI, MACD, Stochastic RSI, TSI...), `volatility` (ATR, Bollinger, Keltner...),
   `volume` (OBV, VWAP, Chaikin money flow...) and `price` (pivot points, Heikin Ashi, ZigZag). Indicators compare, combine (`.minus`, `.divided_by`),
   nest (`Sma::new(10).on(Rsi::default())`) and read other tickers (`Rsi::default().of("SPY")`).
+  Any indicator can be lagged (`.shift(1)`), windowed (`.highest(20)`, `.lowest(n)`, `.sum(n)`)
+  or transformed (`.apply(UnaryOp::Ln)`, `.max_with(b)`); conditions look back with
+  `.held_for(n)`, `.within(n)` and `.latch(reset)`.
+- **Sessions and calendars.** `calendar::Session::nyse()` gives exchange-local time with daylight
+  saving, regular hours, NYSE holidays and early closes. Intraday indicators read it: minutes since
+  the open, session VWAP, high and low, the opening range, and any indicator on daily bars built
+  from intraday ones (`Daily`); calendar indicators give the day of month and trading days to month
+  end. `FlatBefore` closes positions before the close or at a time of day; `InSession` limits
+  entries to regular hours or a time window.
 - **Realistic engine.** Orders fill on the next bar, never on the bar they were decided on.
   - Order types: market, limit, stop, stop-limit and trailing orders, plus brackets, time in
     force, and cancel and modify.
