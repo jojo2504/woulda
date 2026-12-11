@@ -29,6 +29,9 @@ A Rust backtesting library: what *would* a strategy have done on past data?
   - Perpetual swaps (feature `crypto`): leverage, cross or isolated margin, maintenance tiers,
     funding, and losses capped at the margin (insurance fund).
   - Several currencies, plus dividends, splits and delistings.
+  - A cap on open positions across tickers. When more tickers want in than the cap allows,
+    entries are ranked by a score the strategy sets (`ctx.set_priority`), and ties are broken by
+    a seeded draw rather than by the order the tickers are listed in.
 - **Clean data handling.** Timestamps are snapped to the bar grid, bars are validated, history
   before the start date warms up indicators, and today's unfinished bar is dropped. Yahoo
   Finance download is built in.

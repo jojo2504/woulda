@@ -1,5 +1,6 @@
 //! Several tickers: reference tickers (data only), reading another ticker
-//! from a rule, exchanges in other time zones, and what each rule may see.
+//! from a rule, exchanges in other time zones, what each rule may see, and
+//! a cap on positions with entries ranked by strength.
 //!
 //! Every ticker's rule runs on its own bars, against the same portfolio.
 //! A rule only sees another ticker's bars that were complete when its own
@@ -13,6 +14,7 @@ use std::ops::ControlFlow;
 
 use common::{BuyPercent, ExitAll, daily, walk};
 use time::UtcOffset;
+use woulda::data::BarData;
 use woulda::{
     backtest::{Ctx, Engine},
     indicator::{Indicator, Source, average::Sma, momentum::Rsi},
@@ -40,6 +42,25 @@ impl Payable for Peek {
     }
 }
 
+/// Ranks this ticker's entry by its 20-bar return: when the position cap
+/// cannot take every entry of a bar, the strongest go first instead of
+/// whichever ticker happens to be listed first.
+#[derive(Debug, Clone, Copy)]
+struct RankByReturn;
+
+impl Payable for RankByReturn {
+    type State = ();
+    fn execute(&self, ctx: &mut Ctx, _: &mut ()) -> ControlFlow<Stop> {
+        let bars = ctx.series();
+        if bars.len() > 20 {
+            let now = bars[bars.len() - 1].close();
+            let start = bars[bars.len() - 21].close();
+            ctx.set_priority(now / start - 1.0);
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 fn main() {
     // Trade the stocks only when the market (SPY, never traded) is strong,
     // and only the ones beating it over 20 days.
@@ -48,11 +69,17 @@ fn main() {
         .divided_by(Source::Close.of("SPY"))
         .above(Sma::new(20).on(Source::Close.divided_by(Source::Close.of("SPY"))));
     let strategy = Peek
-        .also(market_ok.and(beats_spy).then(BuyPercent(0.3)))
+        .also(
+            market_ok
+                .and(beats_spy)
+                .then(RankByReturn.also(BuyPercent(0.3))),
+        )
         .also(Source::Close.below(Sma::new(50)).then(ExitAll));
 
     let config = daily(&["AAPL", "MSFT", "BHP"], 300)
         .with_references(["SPY"])
+        // At most two stocks at once, strongest entries first.
+        .with_max_positions(2)
         // BHP trades in Sydney: its daily bars belong to their local date.
         .with_session_offset("BHP", UtcOffset::from_hms(10, 0, 0).unwrap());
     let mut engine = Engine::new(config, strategy);

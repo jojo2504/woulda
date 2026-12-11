@@ -27,6 +27,8 @@ pub(crate) enum Action {
     CancelAll(TickerId),
     /// Change one open order.
     Modify(OrderId, Modify),
+    /// Rank a ticker's entry on this slot.
+    Priority(TickerId, f64),
 }
 
 /// What a rule sees on one bar: one ticker, one slot, read only.
@@ -54,7 +56,8 @@ pub struct View<'a> {
 ///
 /// What it submits, cancels or modifies is applied after every ticker has
 /// decided, and orders fill from the next bar on, so the order in which
-/// tickers run does not change results.
+/// tickers run does not change results (the position cap ranks entries by
+/// [`set_priority`](Self::set_priority), not by who asked first).
 pub struct Ctx<'a> {
     view: View<'a>,
     actions: &'a mut Vec<Action>,
@@ -304,6 +307,21 @@ impl<'a> Ctx<'a> {
     /// opens a short (margin accounts only).
     pub fn sell(&mut self, quantity: f64) -> OrderId {
         self.submit(Order::market(self.ticker, Side::Sell, quantity))
+    }
+
+    /// Ranks the current ticker's entry on this slot against the other
+    /// tickers' when [`Config::with_max_positions`](crate::backtest::Config::with_max_positions)
+    /// cannot admit every new entry: higher goes first, e.g. a momentum
+    /// score or a signal strength. Entries without a priority (or with a
+    /// NaN one) go after every entry with one; equal priorities are ordered
+    /// by [`Config::with_entry_tiebreak`](crate::backtest::Config::with_entry_tiebreak).
+    ///
+    /// Can be called before or after submitting; the last call on a slot
+    /// wins. Withdrawn with this rule's orders if it fails. No effect
+    /// without a cap, or on a ticker already held or with an order waiting
+    /// from an earlier slot, which is never limited.
+    pub fn set_priority(&mut self, score: f64) {
+        self.actions.push(Action::Priority(self.ticker, score));
     }
 
     /// Cancels an open order. Ignored if it already left the book.
