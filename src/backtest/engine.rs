@@ -39,7 +39,7 @@ use yahoo_finance_api::{YahooConnector, YahooError};
 
 pub use crate::backtest::ctx::{Ctx, View};
 
-use crate::backtest::config::{Config, DataPolicy, TickerId, Warmup};
+use crate::backtest::config::{Config, DataPolicy, EntryTiebreak, TickerId, Warmup};
 use crate::backtest::ctx::Action;
 use crate::backtest::errors::SetupError;
 use crate::backtest::fill::{Attempt, Legs, Pending};
@@ -1659,16 +1659,6 @@ impl Run<'_> {
                 .flatten()
                 .all(|kind| Order { kind, ..order }.is_valid())
         });
-        if self.entry_over_limit(k) {
-            self.result.unfilled.push(Unfilled {
-                order_id: id,
-                order,
-                filled: 0.0,
-                timestamp: t,
-                reason: UnfilledReason::MaxPositions,
-            });
-            return;
-        }
         let tradable = !self.config.reference.get(k).copied().unwrap_or(true);
         // No reference price: unknown ticker, or a ticker with no bar yet.
         let reference = self.last(k).map(|b| b.close());
@@ -1687,35 +1677,102 @@ impl Run<'_> {
         }
     }
 
-    /// Whether an order on ticker `k` would open a position beyond
-    /// [`Config::with_max_positions`]: `k` is flat with nothing waiting, and
-    /// open positions plus other flat tickers with waiting orders already
-    /// reach the cap.
-    fn entry_over_limit(&self, k: usize) -> bool {
+    /// Whether ticker `k` holds a position.
+    fn held(&self, k: usize) -> bool {
+        self.portfolio.position(TickerId(k)).quantity().abs() > DUST
+    }
+
+    /// Whether an order on ticker `k` would be an entry for
+    /// [`Config::with_max_positions`]: `k` is flat with nothing waiting.
+    fn is_entry(&self, k: usize) -> bool {
+        !self.held(k) && !self.book.iter().any(|p| p.order.ticker.0 == k)
+    }
+
+    /// Enforces [`Config::with_max_positions`] on the slot's new entries,
+    /// once every ticker has decided. Open positions and flat tickers
+    /// waiting from earlier slots keep their places; the entries share the
+    /// rest by priority (higher first, none last), then by
+    /// [`Config::with_entry_tiebreak`]. The orders of the entries left out
+    /// leave the book as [`UnfilledReason::MaxPositions`].
+    fn cap_entries(&mut self, t: i64, mut entries: Vec<usize>, priority: &[(usize, f64)]) {
         let Some(max) = self.config.max_positions else {
-            return false;
+            return;
         };
-        let held = |j: usize| self.portfolio.position(TickerId(j)).quantity().abs() > DUST;
-        if held(k) || self.book.iter().any(|p| p.order.ticker.0 == k) {
-            return false;
-        }
+        // An entry whose orders were all cancelled or invalid takes no place.
+        entries.retain(|&k| self.book.iter().any(|p| p.order.ticker.0 == k));
         let mut waiting: Vec<usize> = self
             .book
             .iter()
             .map(|p| p.order.ticker.0)
-            .filter(|&j| !held(j))
+            .filter(|&j| !self.held(j) && !entries.contains(&j))
             .collect();
         waiting.sort_unstable();
         waiting.dedup();
-        self.portfolio.open_positions() + waiting.len() >= max
+        let free = max.saturating_sub(self.portfolio.open_positions() + waiting.len());
+        if entries.len() <= free {
+            return;
+        }
+        // Last call wins; NaN counts as no priority.
+        let score = |k: usize| {
+            priority
+                .iter()
+                .rev()
+                .find(|&&(j, _)| j == k)
+                .map(|&(_, p)| p)
+                .filter(|p| !p.is_nan())
+        };
+        let tiebreak = |k: usize| match self.config.entry_tiebreak {
+            EntryTiebreak::Seeded(seed) => tiebreak_hash(seed, t, self.config.ticker[k]),
+            EntryTiebreak::TickerOrder => k as u64,
+        };
+        let mut ranked: Vec<(Option<f64>, u64, usize)> = entries
+            .iter()
+            .map(|&k| (score(k), tiebreak(k), k))
+            .collect();
+        ranked.sort_by(|a, b| {
+            let by_score = match (a.0, b.0) {
+                (Some(x), Some(y)) => y.total_cmp(&x),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            };
+            by_score.then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2))
+        });
+        let out: Vec<usize> = ranked[free..].iter().map(|&(_, _, k)| k).collect();
+        // A left-out ticker was flat with nothing waiting: every order it
+        // has in the book is from this slot.
+        let (gone, kept) = std::mem::take(&mut self.book)
+            .into_iter()
+            .partition(|p| out.contains(&p.order.ticker.0));
+        self.book = kept;
+        for p in gone {
+            self.result
+                .unfilled
+                .push(unfilled(&p, t, UnfilledReason::MaxPositions));
+        }
     }
 
-    /// Applies the rules' actions, in order.
+    /// Applies the rules' actions, in order, then the position cap.
     fn apply(&mut self, t: i64, actions: Vec<Action>) {
         let mut spawned: Vec<Spawn> = Vec::new();
+        let capped = self.config.max_positions.is_some();
+        // Tickers whose first order on this slot was an entry.
+        let mut entries: Vec<usize> = Vec::new();
+        let mut priority: Vec<(usize, f64)> = Vec::new();
         for action in actions {
             match action {
-                Action::Submit { id, order, legs } => self.book(t, id, order, legs, None),
+                Action::Submit { id, order, legs } => {
+                    let k = order.ticker.0;
+                    if capped && !entries.contains(&k) && self.is_entry(k) {
+                        entries.push(k);
+                    }
+                    self.book(t, id, order, legs, None);
+                }
+                Action::Priority(ticker, score) => {
+                    if capped {
+                        priority.push((ticker.0, score));
+                    }
+                }
                 Action::Cancel(id) => {
                     if let Some(i) = self.book.iter().position(|p| p.id == id) {
                         let p = self.book.remove(i);
@@ -1746,6 +1803,9 @@ impl Run<'_> {
                     }
                 }
             }
+        }
+        if !entries.is_empty() {
+            self.cap_entries(t, entries, &priority);
         }
         self.spawn(t, spawned);
     }
@@ -2165,6 +2225,22 @@ impl Run<'_> {
 }
 
 /// Record of an order leaving the book.
+/// Pseudo-random rank of `ticker` among tied entries on slot `t`
+/// (splitmix64 over the seed, the slot and the symbol's FNV-1a hash), so
+/// no ticker is favoured by its name or its place in the config.
+fn tiebreak_hash(seed: u64, t: i64, ticker: &str) -> u64 {
+    fn mix(mut z: u64) -> u64 {
+        z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    let name = ticker.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    mix(mix(mix(seed) ^ t as u64) ^ name)
+}
+
 fn unfilled(p: &Pending, t: i64, reason: UnfilledReason) -> Unfilled {
     Unfilled {
         order_id: p.id,
@@ -2819,25 +2895,48 @@ mod tests {
         assert_eq!(data.sweep(&periods, strategy), first);
     }
 
-    #[test]
-    fn max_positions_limits_same_bar_entries() {
-        use crate::backtest::order::UnfilledReason;
-        let names: Vec<Ticker> = vec!["A", "B", "C"];
+    /// Every ticker tries to enter on every bar while flat, with
+    /// `priority(name)` if given.
+    fn crowded_entries(
+        names: Vec<Ticker>,
+        cfg: Config,
+        priority: fn(&str) -> Option<f64>,
+    ) -> BacktestResult {
         let data: Vec<(&str, Vec<Bar>)> = names
             .iter()
             .map(|&n| (n, (0..5).map(|d| flat(d, 10.0)).collect()))
             .collect();
-        // Every ticker tries to enter on every bar while flat.
-        let rule = FnPay(|ctx: &mut Ctx| {
+        let rule = FnPay(move |ctx: &mut Ctx| {
             if ctx.portfolio().position(ctx.ticker()).quantity() == 0.0
                 && ctx.pending_orders().next().is_none()
             {
                 ctx.buy(1.0);
+                if let Some(p) = priority(ctx.ticker_name()) {
+                    ctx.set_priority(p);
+                }
             }
             pass()
         });
-        let cfg = config(names).with_max_positions(2);
-        let r = engine(cfg, rule, data).run().unwrap();
+        engine(cfg, rule, data).run().unwrap()
+    }
+
+    /// Symbols of the tickers traded, sorted.
+    fn traded(r: &BacktestResult, names: &[Ticker]) -> Vec<Ticker> {
+        let mut t: Vec<Ticker> = r.trades.iter().map(|t| names[t.ticker.index()]).collect();
+        t.sort_unstable();
+        t.dedup();
+        t
+    }
+
+    #[test]
+    fn max_positions_limits_same_bar_entries() {
+        use crate::backtest::config::EntryTiebreak;
+        use crate::backtest::order::UnfilledReason;
+        let names: Vec<Ticker> = vec!["A", "B", "C"];
+        let cfg = config(names.clone())
+            .with_max_positions(2)
+            .with_entry_tiebreak(EntryTiebreak::TickerOrder);
+        let r = crowded_entries(names, cfg, |_| None);
         assert_eq!(r.portfolio.open_positions(), 2);
         assert!(r.trades.iter().all(|t| t.ticker.index() < 2));
         assert!(
@@ -2846,6 +2945,84 @@ mod tests {
                 .all(|u| u.reason == UnfilledReason::MaxPositions && u.order.ticker.index() == 2)
         );
         assert!(!r.unfilled.is_empty());
+    }
+
+    #[test]
+    fn max_positions_admits_highest_priority_first() {
+        let names: Vec<Ticker> = vec!["A", "B", "C", "D"];
+        let cfg = config(names.clone()).with_max_positions(2);
+        // D has none, C has NaN: both go after any real priority.
+        let r = crowded_entries(names.clone(), cfg, |n| match n {
+            "A" => Some(1.0),
+            "B" => Some(3.0),
+            "C" => Some(f64::NAN),
+            _ => None,
+        });
+        assert_eq!(traded(&r, &names), vec!["A", "B"]);
+    }
+
+    #[test]
+    fn seeded_tiebreak_ignores_ticker_order() {
+        use crate::backtest::config::EntryTiebreak;
+        let forward: Vec<Ticker> = vec!["A", "B", "C", "D", "E", "F"];
+        let backward: Vec<Ticker> = forward.iter().rev().copied().collect();
+        let mut picks = Vec::new();
+        for seed in 0..8 {
+            let run = |names: &Vec<Ticker>| {
+                let cfg = config(names.clone())
+                    .with_max_positions(2)
+                    .with_entry_tiebreak(EntryTiebreak::Seeded(seed));
+                traded(&crowded_entries(names.clone(), cfg, |_| None), names)
+            };
+            let pick = run(&forward);
+            assert_eq!(pick.len(), 2);
+            assert_eq!(pick, run(&backward));
+            picks.push(pick);
+        }
+        // Seeds draw different winners, not always the first listed.
+        picks.dedup();
+        assert!(picks.len() > 1);
+    }
+
+    #[test]
+    fn waiting_entries_keep_their_place() {
+        use crate::backtest::order::UnfilledReason;
+        let names: Vec<Ticker> = vec!["A", "B", "C"];
+        // A's limit order waits from day 0 without filling; B and C, with
+        // higher priority, enter on day 1 and only one fits.
+        let data: Vec<(&str, Vec<Bar>)> = names
+            .iter()
+            .map(|&n| (n, (0..5).map(|d| flat(d, 10.0)).collect()))
+            .collect();
+        let rule = FnPay(|ctx: &mut Ctx| {
+            let day = ctx.timestamp() / DAY;
+            let flat = ctx.portfolio().position(ctx.ticker()).quantity() == 0.0
+                && ctx.pending_orders().next().is_none();
+            match ctx.ticker_name() {
+                "A" if day == 0 && flat => {
+                    ctx.submit(Order::new(
+                        ctx.ticker(),
+                        Side::Buy,
+                        OrderKind::Limit { price: 1.0 },
+                        1.0,
+                    ));
+                }
+                "B" | "C" if day == 1 && flat => {
+                    ctx.buy(1.0);
+                    ctx.set_priority(if ctx.ticker_name() == "B" { 2.0 } else { 1.0 });
+                }
+                _ => {}
+            }
+            pass()
+        });
+        let cfg = config(names.clone()).with_max_positions(2);
+        let r = engine(cfg, rule, data).run().unwrap();
+        assert_eq!(traded(&r, &names), vec!["B"]);
+        assert!(
+            r.unfilled
+                .iter()
+                .any(|u| u.reason == UnfilledReason::MaxPositions && u.order.ticker.index() == 2)
+        );
     }
 
     #[test]

@@ -23,7 +23,7 @@ cargo run --example <name>
 | `intrabar` | Finer bars resolving a margin call inside a bar (`with_intrabar`, `add_intrabar_data`) |
 | `currencies` | Instrument currencies, exchange-rate tickers, FX fees, base currency |
 | `corporate_actions` | Dividends, splits, delistings |
-| `multi_ticker` | Reference tickers, reading other tickers, session offsets, what a rule may see |
+| `multi_ticker` | Reference tickers, reading other tickers, session offsets, what a rule may see, a ranked position cap |
 | `data_handling` | Date range, warm-up (bars or duration), strict vs lenient data policy |
 | `results` | Equity curve, fills, unfilled and open orders, trades, events, portfolio, metrics |
 | `sweep` | `run_parallel`, `sweep` over a parameter grid, `sweep_with` over configs |

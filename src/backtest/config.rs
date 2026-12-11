@@ -194,6 +194,29 @@ pub enum DataPolicy {
     Lenient,
 }
 
+/// Order of new entries that tie on priority when
+/// [`Config::with_max_positions`] cannot admit them all (see
+/// [`Ctx::set_priority`](crate::backtest::Ctx::set_priority)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum EntryTiebreak {
+    /// A pseudo-random order drawn from the seed, the slot and the ticker
+    /// symbol. Runs are reproducible, no ticker is favoured by its name or
+    /// its place in the config, and reordering the tickers changes nothing.
+    /// Running several seeds shows how much results depend on which ties
+    /// won.
+    Seeded(u64),
+    /// Tickers listed first in the config go first, for configs listed in
+    /// order of preference.
+    TickerOrder,
+}
+
+impl Default for EntryTiebreak {
+    fn default() -> Self {
+        Self::Seeded(0)
+    }
+}
+
 /// Margin account settings. Without them the account is cash only: long
 /// positions, paid in full.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -296,6 +319,9 @@ pub struct Config {
     /// Most positions open at once, over all tickers.
     #[cfg_attr(feature = "serde", serde(default))]
     pub(crate) max_positions: Option<usize>,
+    /// Order of tied entries beyond `max_positions`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) entry_tiebreak: EntryTiebreak,
 }
 
 impl Config {
@@ -335,6 +361,7 @@ impl Config {
             fit_to_cash: false,
             now: None,
             max_positions: None,
+            entry_tiebreak: EntryTiebreak::default(),
         }
     }
 
@@ -620,9 +647,13 @@ impl Config {
     }
 
     /// Caps the number of positions open at once, over all tickers. An
-    /// order on a flat ticker with no order waiting is an entry; entries
-    /// beyond the cap (counting open positions and tickers with a waiting
-    /// entry, in the order the orders are placed) leave as
+    /// order on a flat ticker with no order waiting is an entry. Open
+    /// positions and flat tickers with an order waiting from an earlier
+    /// slot take their places first; once every ticker has decided, the
+    /// slot's new entries share what is left, highest
+    /// [`Ctx::set_priority`](crate::backtest::Ctx::set_priority) first, ties
+    /// ordered by [`with_entry_tiebreak`](Self::with_entry_tiebreak). The
+    /// orders of entries that do not fit leave as
     /// [`UnfilledReason::MaxPositions`](crate::backtest::order::UnfilledReason::MaxPositions).
     /// Orders on tickers already held or waiting are never limited.
     ///
@@ -632,6 +663,14 @@ impl Config {
     pub fn with_max_positions(mut self, n: usize) -> Self {
         assert!(n > 0, "max_positions must be > 0");
         self.max_positions = Some(n);
+        self
+    }
+
+    /// Sets how entries with the same priority are ordered when
+    /// [`with_max_positions`](Self::with_max_positions) cannot admit them
+    /// all. Defaults to [`EntryTiebreak::Seeded`] with seed 0.
+    pub fn with_entry_tiebreak(mut self, tiebreak: EntryTiebreak) -> Self {
+        self.entry_tiebreak = tiebreak;
         self
     }
 
