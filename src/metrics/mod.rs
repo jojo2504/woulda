@@ -328,7 +328,11 @@ impl Metrics {
 
         let sqn = if trade_count >= 2 {
             let mean = avg_trade_return;
-            let var = trade_returns.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / (count - 1.0);
+            let var = trade_returns
+                .iter()
+                .map(|r| (r - mean).powi(2))
+                .sum::<f64>()
+                / (count - 1.0);
             let sd = var.sqrt();
             if sd > 0.0 {
                 (count.min(100.0)).sqrt() * mean / sd
