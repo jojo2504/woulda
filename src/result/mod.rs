@@ -18,6 +18,10 @@ pub struct EquityPoint {
     /// Sum of `|quantity| * price` over all positions, in the base currency.
     /// Divide by `equity` for leverage.
     pub gross_exposure: f64,
+    /// Risk-free cash accrual fraction earned over the step ending at this
+    /// point (`0.0` on the first point or when `cash_rate` is `0.0`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub cash_return: f64,
 }
 
 /// Long or short.
@@ -226,6 +230,35 @@ impl BacktestResult {
             .collect()
     }
 
+    /// Simple return of every step of the equity curve in excess of the
+    /// step's realized risk-free cash accrual (`returns()[i] - equity_curve[i + 1].cash_return`).
+    ///
+    /// Has the same length and alignment as [`returns`](Self::returns). When
+    /// `cash_return` is `0.0`, equals [`returns`](Self::returns). Tiny
+    /// floating-point residuals (`<= 1e-12`) from matching a non-zero
+    /// `cash_return` are snapped to `0.0` so idle cash yields exact zeros.
+    pub fn excess_returns(&self) -> Vec<f64> {
+        self.equity_curve
+            .windows(2)
+            .map(|pair| {
+                let (prev, next) = (pair[0].equity, pair[1].equity);
+                let r = if prev > 0.0 { next / prev - 1.0 } else { 0.0 };
+                if !r.is_finite() {
+                    return 0.0;
+                }
+                let c = pair[1].cash_return;
+                let ex = r - c;
+                if c != 0.0 && ex.abs() <= 1e-12 * (1.0 + r.abs()) {
+                    0.0
+                } else if ex.is_finite() {
+                    ex
+                } else {
+                    0.0
+                }
+            })
+            .collect()
+    }
+
     /// Timestamps matching [`returns`](Self::returns): the slot at the end
     /// of each step.
     pub fn return_timestamps(&self) -> Vec<i64> {
@@ -251,6 +284,7 @@ mod tests {
                     equity,
                     cash: equity,
                     gross_exposure: 0.0,
+                    cash_return: 0.0,
                 })
                 .collect(),
             ..Default::default()

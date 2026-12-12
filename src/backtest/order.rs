@@ -20,9 +20,15 @@
 //!
 //! Slippage (see [`Config::with_slippage`](crate::backtest::Config::with_slippage)
 //! and [`Config::with_slippage_pips`](crate::backtest::Config::with_slippage_pips))
-//! applies to market and stop fills. When several orders fill on the same
-//! slot, sells run before buys, so a sale frees cash for a buy. Within each
-//! side, orders run in submission order.
+//! applies to market, stop, triggered stop-limit and gap-through limit fills.
+//! When several orders fill on the same slot, fills execute in four
+//! deterministic causal classes (breaking ties by submission order):
+//! 1. at-open fills that reduce an existing position (freeing cash/margin),
+//! 2. at-open fills that open or add to a position,
+//! 3. intrabar fills that open or add to a position,
+//! 4. intrabar fills that reduce an existing position (so intrabar exits
+//!    cannot fund opening or intrabar entries, and stop-losses booked before
+//!    take-profits still win if both hit intrabar).
 
 use crate::backtest::config::TickerId;
 
@@ -125,9 +131,24 @@ pub enum TimeInForce {
 ///
 /// Once the entry is done (filled, or partly filled and then expired or
 /// cancelled), the exits are placed for the quantity filled, on the
-/// opposite side, good-till-cancelled. When one exit fills, the other is
-/// cancelled. If both could fill on the same bar, the stop loss wins: the
-/// bar's path is unknown, so the worse outcome is assumed.
+/// opposite side, good-till-cancelled, and marked [`Order::reduce_only`].
+/// When one exit fills, the other is cancelled.
+///
+/// On the entry's fill bar, newly spawned exits are evaluated in a second
+/// pass before intrabar margin checks, using a synthetic bar starting at the
+/// entry's fill price:
+/// - `stop_loss` is active on the entry bar for every entry order type
+///   (`Market`, `Limit`, `Stop`, `StopLimit`, trailing).
+/// - `take_profit` is active on the entry bar only when the entry filled at
+///   the bar's open (e.g. a `Market` order or a gap-through limit/stop),
+///   never after an ambiguous intrabar fill.
+/// - If both exits trigger on the same bar, a gap-open exit wins over an
+///   intrabar exit; when both trigger intrabar (or on the entry bar), the
+///   stop loss wins because the bar's internal path is unknown.
+///
+/// When [`Config::with_intrabar`](crate::backtest::Config::with_intrabar) is
+/// active and finer bars cover the slot, entries and their spawned bracket
+/// exits are resolved chronologically across the finer bars.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Bracket {
@@ -153,6 +174,11 @@ pub struct Order {
     pub time_in_force: TimeInForce,
     /// Number of shares. Fractional quantities are allowed.
     pub quantity: f64,
+    /// When `true`, the order can only reduce an existing position and is
+    /// clamped to the live held quantity at fill time; if flat or on the
+    /// same side as the position, it leaves as [`UnfilledReason::ReduceOnly`].
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub reduce_only: bool,
 }
 
 impl Order {
@@ -164,6 +190,7 @@ impl Order {
             kind,
             time_in_force: TimeInForce::default(),
             quantity,
+            reduce_only: false,
         }
     }
 
@@ -175,6 +202,12 @@ impl Order {
     /// Sets how long the order stays open.
     pub fn with_time_in_force(mut self, time_in_force: TimeInForce) -> Self {
         self.time_in_force = time_in_force;
+        self
+    }
+
+    /// Sets whether this order may only reduce an existing position.
+    pub fn with_reduce_only(mut self, reduce_only: bool) -> Self {
+        self.reduce_only = reduce_only;
         self
     }
 
@@ -295,4 +328,7 @@ pub enum UnfilledReason {
     /// An entry beyond [`Config::with_max_positions`](crate::backtest::Config::with_max_positions).
     /// Never entered the book.
     MaxPositions,
+    /// A reduce-only order could not reduce the current position (flat or
+    /// on the same side as the position).
+    ReduceOnly,
 }

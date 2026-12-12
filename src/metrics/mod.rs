@@ -117,6 +117,10 @@ pub struct Metrics {
     /// [`cvar_95`](Self::cvar_95) at 99%.
     #[cfg_attr(feature = "serde", serde(default))]
     pub cvar_99: f64,
+    /// Geometric annualised return in excess of the risk-free rate (or
+    /// realized per-step cash yield under [`Metrics::compute_excess`]).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub excess_cagr: f64,
 }
 
 impl Metrics {
@@ -124,6 +128,21 @@ impl Metrics {
     ///
     /// `risk_free` is the annual risk-free rate as a fraction (0.03 = 3%).
     pub fn compute(result: &BacktestResult, risk_free: f64) -> Self {
+        Self::compute_inner(result, Some(risk_free))
+    }
+
+    /// Computes the metrics of `result` using each step's realized
+    /// [`EquityPoint::cash_return`](crate::result::EquityPoint::cash_return)
+    /// as the per-period risk-free rate.
+    ///
+    /// Sharpe, Sortino, and [`excess_cagr`](Self::excess_cagr) are computed
+    /// from excess returns so idle cash earning a time-varying rate yields
+    /// `sharpe = 0.0`, `sortino = 0.0`, and `excess_cagr = 0.0`.
+    pub fn compute_excess(result: &BacktestResult) -> Self {
+        Self::compute_inner(result, None)
+    }
+
+    fn compute_inner(result: &BacktestResult, fixed_risk_free: Option<f64>) -> Self {
         let curve = &result.equity_curve;
 
         let (start_equity, end_equity, years) = match (curve.first(), curve.last()) {
@@ -148,25 +167,64 @@ impl Metrics {
         };
 
         // Period returns. A step from a non-positive equity has no return.
-        let returns: Vec<f64> = curve
-            .windows(2)
-            .filter_map(|pair| match pair {
-                [prev, next] if prev.equity > 0.0 => Some(next.equity / prev.equity - 1.0),
-                _ => None,
-            })
-            .collect();
+        let mut raw_returns: Vec<f64> = Vec::with_capacity(curve.len().saturating_sub(1));
+        let mut excess_returns: Vec<f64> = Vec::with_capacity(curve.len().saturating_sub(1));
+        let mut cash_factor = 1.0_f64;
+        for pair in curve.windows(2) {
+            let (prev, next) = (pair[0], pair[1]);
+            if prev.equity > 0.0 {
+                let r = next.equity / prev.equity - 1.0;
+                raw_returns.push(r);
+                let c = next.cash_return;
+                let ex = r - c;
+                let ex = if c != 0.0 && ex.abs() <= 1e-12 * (1.0 + r.abs()) {
+                    0.0
+                } else {
+                    ex
+                };
+                excess_returns.push(ex);
+                cash_factor *= 1.0 + c;
+            }
+        }
 
-        let n = returns.len() as f64;
-        let periods_per_year = if years > 0.0 { n / years } else { 0.0 };
-
-        let mean = if returns.is_empty() {
-            0.0
-        } else {
-            returns.iter().sum::<f64>() / n
+        let excess_cagr = match fixed_risk_free {
+            Some(rf) => {
+                if years > 0.0 && start_equity > 0.0 && end_equity > 0.0 && (1.0 + rf) > 0.0 {
+                    (1.0 + cagr) / (1.0 + rf) - 1.0
+                } else {
+                    0.0
+                }
+            }
+            None => {
+                if years > 0.0 && start_equity > 0.0 && end_equity > 0.0 && cash_factor > 0.0 {
+                    let ratio = (end_equity / start_equity) / cash_factor;
+                    if (ratio - 1.0).abs() <= 1e-12 {
+                        0.0
+                    } else {
+                        ratio.powf(1.0 / years) - 1.0
+                    }
+                } else {
+                    0.0
+                }
+            }
         };
 
-        let std_dev = if returns.len() >= 2 {
-            let sum_sq: f64 = returns.iter().map(|r| (r - mean).powi(2)).sum();
+        let stat_returns: &[f64] = if fixed_risk_free.is_some() {
+            &raw_returns
+        } else {
+            &excess_returns
+        };
+        let n = stat_returns.len() as f64;
+        let periods_per_year = if years > 0.0 { n / years } else { 0.0 };
+
+        let mean = if stat_returns.is_empty() {
+            0.0
+        } else {
+            stat_returns.iter().sum::<f64>() / n
+        };
+
+        let std_dev = if stat_returns.len() >= 2 {
+            let sum_sq: f64 = stat_returns.iter().map(|r| (r - mean).powi(2)).sum();
             (sum_sq / (n - 1.0)).sqrt()
         } else {
             0.0
@@ -174,30 +232,37 @@ impl Metrics {
 
         let volatility = std_dev * periods_per_year.sqrt();
 
-        // Per-period risk-free rate.
-        let rf_period = if periods_per_year > 0.0 {
-            (1.0 + risk_free).powf(1.0 / periods_per_year) - 1.0
-        } else {
-            0.0
+        // Per-period risk-free rate (0 when already subtracted per step).
+        let rf_period = match fixed_risk_free {
+            Some(risk_free) if periods_per_year > 0.0 => {
+                (1.0 + risk_free).powf(1.0 / periods_per_year) - 1.0
+            }
+            _ => 0.0,
         };
 
-        let sharpe = if returns.len() >= 2 && std_dev > 0.0 && periods_per_year > 0.0 {
+        let non_degenerate = if fixed_risk_free.is_some() {
+            std_dev > 0.0
+        } else {
+            std_dev > 1e-12
+        };
+
+        let sharpe = if stat_returns.len() >= 2 && non_degenerate && periods_per_year > 0.0 {
             (mean - rf_period) / std_dev * periods_per_year.sqrt()
         } else {
             0.0
         };
 
-        let downside = if returns.is_empty() {
+        let downside = if stat_returns.is_empty() {
             0.0
         } else {
-            let sum_sq: f64 = returns
+            let sum_sq: f64 = stat_returns
                 .iter()
                 .map(|r| (r - rf_period).min(0.0).powi(2))
                 .sum();
             (sum_sq / n).sqrt()
         };
 
-        let sortino = if downside > 0.0 && std_dev > 0.0 && periods_per_year > 0.0 {
+        let sortino = if downside > 0.0 && non_degenerate && periods_per_year > 0.0 {
             (mean - rf_period) / downside * periods_per_year.sqrt()
         } else {
             0.0
@@ -259,8 +324,8 @@ impl Metrics {
             0.0
         };
 
-        let (var_95, cvar_95) = tail_risk(&returns, 0.95);
-        let (var_99, cvar_99) = tail_risk(&returns, 0.99);
+        let (var_95, cvar_95) = tail_risk(&raw_returns, 0.95);
+        let (var_99, cvar_99) = tail_risk(&raw_returns, 0.99);
 
         let (exposure_sum, exposure_count) = curve
             .iter()
@@ -328,7 +393,11 @@ impl Metrics {
 
         let sqn = if trade_count >= 2 {
             let mean = avg_trade_return;
-            let var = trade_returns.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / (count - 1.0);
+            let var = trade_returns
+                .iter()
+                .map(|r| (r - mean).powi(2))
+                .sum::<f64>()
+                / (count - 1.0);
             let sd = var.sqrt();
             if sd > 0.0 {
                 (count.min(100.0)).sqrt() * mean / sd
@@ -400,6 +469,7 @@ impl Metrics {
             cvar_95: finite_or_zero(cvar_95),
             var_99: finite_or_zero(var_99),
             cvar_99: finite_or_zero(cvar_99),
+            excess_cagr: finite_or_zero(excess_cagr),
         }
     }
 }
@@ -532,6 +602,7 @@ mod tests {
                     equity,
                     cash: 0.0,
                     gross_exposure: 0.0,
+                    cash_return: 0.0,
                 })
                 .collect(),
             ..Default::default()
@@ -712,6 +783,7 @@ mod tests {
             equity,
             cash: 0.0,
             gross_exposure,
+            cash_return: 0.0,
         };
         let result = BacktestResult {
             equity_curve: vec![

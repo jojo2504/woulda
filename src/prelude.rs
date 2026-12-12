@@ -29,8 +29,8 @@
 //! by the glob imports, so a local `Candle` type still works.
 
 pub use crate::backtest::config::{
-    DataPolicy, DateRange, EntryTiebreak, Fee, FeeKind, Liquidation, Margin, Ticker, TickerId,
-    Warmup,
+    DataPolicy, DateRange, EntryTiebreak, Fee, FeeKind, Liquidation, Margin, Rate, Ticker,
+    TickerId, Warmup,
 };
 pub use crate::backtest::instrument::Instrument;
 #[cfg(feature = "futures")]

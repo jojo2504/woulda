@@ -217,6 +217,57 @@ impl Default for EntryTiebreak {
     }
 }
 
+/// Annual interest rate: either a fixed fraction or read from a reference
+/// ticker's close (quoted in percent, e.g. `^IRX` at `4.5` means `4.5%` = `0.045`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Rate {
+    /// Constant annual rate as a fraction (`0.05` = 5%).
+    Fixed(f64),
+    /// Reference ticker's close divided by `100.0`, plus `spread`, floored at
+    /// `floor`: `((close / 100.0) + spread).max(floor)`.
+    Series {
+        /// Reference ticker symbol (added as a reference automatically).
+        #[cfg_attr(feature = "serde", serde(with = "crate::serde_util::interned"))]
+        ticker: Ticker,
+        /// Spread added to the series rate as a fraction (may be negative).
+        spread: f64,
+        /// Lower bound on the resulting annual rate, as a fraction.
+        floor: f64,
+    },
+}
+
+impl Default for Rate {
+    fn default() -> Self {
+        Self::Fixed(0.0)
+    }
+}
+
+impl Rate {
+    /// Convenience constructor for [`Rate::Series`] that interns `ticker`.
+    pub fn series(ticker: &str, spread: f64, floor: f64) -> Self {
+        Self::Series {
+            ticker: intern(ticker),
+            spread,
+            floor,
+        }
+    }
+
+    fn validate(self) {
+        match self {
+            Self::Fixed(r) => {
+                assert!(r.is_finite() && r >= 0.0, "rate must be finite and >= 0");
+            }
+            Self::Series { spread, floor, .. } => {
+                assert!(
+                    spread.is_finite() && floor.is_finite() && floor >= 0.0,
+                    "rate series spread must be finite and floor must be finite and >= 0"
+                );
+            }
+        }
+    }
+}
+
 /// Margin account settings. Without them the account is cash only: long
 /// positions, paid in full.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -225,23 +276,32 @@ pub struct Margin {
     /// Equity needed to add exposure, as a fraction of the gross exposure
     /// after the trade: `0.5` allows 2x leverage.
     pub initial: f64,
-    /// Equity below which every position is liquidated, as a fraction of
-    /// the gross exposure. Checked at every close.
+    /// Equity below which positions are liquidated, as a fraction of
+    /// the gross exposure. Checked during every bar (against worst prices
+    /// or finer intrabar bars) and at every close.
     pub maintenance: f64,
-    /// Annual interest charged on negative cash, as a fraction.
+    /// Annual interest charged on negative free cash (cash excluding spot
+    /// short-sale proceeds), as a fraction. Overridden when
+    /// [`Config::with_margin_rate`] is set.
     pub interest_rate: f64,
     /// Annual fee on the value of short positions, as a fraction.
     pub borrow_rate: f64,
+    /// Annual interest rebate earned on spot short-sale proceeds, as a
+    /// fraction. Default `0.0`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub short_rebate: f64,
 }
 
 impl Margin {
-    /// US Reg T style: 50% initial, 25% maintenance, no interest or borrow fee.
+    /// US Reg T style: 50% initial, 25% maintenance, no interest, borrow fee,
+    /// or short rebate.
     pub fn reg_t() -> Self {
         Self {
             initial: 0.5,
             maintenance: 0.25,
             interest_rate: 0.0,
             borrow_rate: 0.0,
+            short_rebate: 0.0,
         }
     }
 
@@ -254,6 +314,12 @@ impl Margin {
     /// Sets the fee on short positions.
     pub fn with_borrow_rate(mut self, rate: f64) -> Self {
         self.borrow_rate = rate;
+        self
+    }
+
+    /// Sets the annual rebate earned on spot short-sale proceeds.
+    pub fn with_short_rebate(mut self, rate: f64) -> Self {
+        self.short_rebate = rate;
         self
     }
 }
@@ -300,9 +366,18 @@ pub struct Config {
     pub(crate) slippage: f64,
     /// Slippage in pips, on top of `slippage`.
     pub(crate) slippage_pips: f64,
+    /// Required intrabar trade-through fraction for passive limit fills.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) limit_penetration: f64,
     /// Price of one pip for each ticker.
     pub(crate) pip_size: Vec<f64>,
     pub(crate) margin: Option<Margin>,
+    /// Annual interest rate earned on positive free cash.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) cash_rate: Rate,
+    /// Optional dynamic or fixed override for margin debit interest.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) margin_rate: Option<Rate>,
     /// Kind of each ticker.
     pub(crate) instrument: Vec<Instrument>,
     pub(crate) liquidation: Liquidation,
@@ -349,8 +424,11 @@ impl Config {
             initial_cash: DEFAULT_CASH,
             slippage: 0.0,
             slippage_pips: 0.0,
+            limit_penetration: 0.0,
             pip_size: vec![DEFAULT_PIP_SIZE; n],
             margin: None,
+            cash_rate: Rate::Fixed(0.0),
+            margin_rate: None,
             instrument: vec![Instrument::Spot; n],
             liquidation: Liquidation::default(),
             intrabar: None,
@@ -380,8 +458,9 @@ impl Config {
     }
 
     /// Sets the slippage, as a fraction of the price: `0.001` makes buys
-    /// fill 0.1% higher and sells 0.1% lower. It applies to market, stop and
-    /// trailing-stop fills. Limit fills never get a worse price than the limit.
+    /// fill 0.1% higher and sells 0.1% lower. It applies to market, stop,
+    /// trailing-stop, triggered stop-limit and gap-through limit fills.
+    /// Passive intrabar limit fills never get a worse price than the limit.
     ///
     /// # Panics
     ///
@@ -389,6 +468,25 @@ impl Config {
     pub fn with_slippage(mut self, slippage: f64) -> Self {
         assert!((0.0..1.0).contains(&slippage), "slippage must be in [0, 1)");
         self.slippage = slippage;
+        self
+    }
+
+    /// Requires passive intrabar limit fills (including take-profits and
+    /// already-triggered stop-limits) to trade through the limit price by at
+    /// least `penetration` as a fraction of the limit price: a buy limit at
+    /// `p` requires `low <= p * (1 - penetration)` and a sell limit requires
+    /// `high >= p * (1 + penetration)`. Gap-through opens still fill at the
+    /// open (with slippage). Default `0.0` (bare touch fills).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `penetration` is not in `[0, 1)`.
+    pub fn with_limit_penetration(mut self, penetration: f64) -> Self {
+        assert!(
+            (0.0..1.0).contains(&penetration),
+            "limit penetration must be in [0, 1)"
+        );
+        self.limit_penetration = penetration;
         self
     }
 
@@ -531,13 +629,83 @@ impl Config {
             "margin needs 0 < maintenance <= initial <= 1"
         );
         assert!(
-            [margin.interest_rate, margin.borrow_rate]
-                .iter()
-                .all(|r| r.is_finite() && *r >= 0.0),
+            [
+                margin.interest_rate,
+                margin.borrow_rate,
+                margin.short_rebate
+            ]
+            .iter()
+            .all(|r| r.is_finite() && *r >= 0.0),
             "margin rates must be finite and >= 0"
         );
         self.margin = Some(margin);
         self
+    }
+
+    /// Sets the annual interest rate earned on positive free cash (excluding
+    /// spot short-sale proceeds). Default [`Rate::Fixed`]`(0.0)`.
+    ///
+    /// For [`Rate::Series`], the rate ticker is added as a reference if not
+    /// already present.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the rate parameters are invalid (non-finite or negative rate/floor).
+    pub fn with_cash_rate(mut self, rate: Rate) -> Self {
+        rate.validate();
+        if let Rate::Series { ticker, .. } = rate {
+            self.add_reference(intern(ticker));
+        }
+        self.cash_rate = rate;
+        self
+    }
+
+    /// Sets the annual interest rate charged on negative free cash (cash
+    /// minus spot short-sale proceeds), overriding [`Margin::interest_rate`].
+    ///
+    /// For [`Rate::Series`], the rate ticker is added as a reference if not
+    /// already present.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the rate parameters are invalid (non-finite or negative rate/floor).
+    pub fn with_margin_rate(mut self, rate: Rate) -> Self {
+        rate.validate();
+        if let Rate::Series { ticker, .. } = rate {
+            self.add_reference(intern(ticker));
+        }
+        self.margin_rate = Some(rate);
+        self
+    }
+
+    /// Current margin settings, if margin is enabled.
+    pub fn margin(&self) -> Option<Margin> {
+        self.margin
+    }
+
+    /// Current cash interest rate.
+    pub fn cash_rate(&self) -> Rate {
+        self.cash_rate
+    }
+
+    /// Current margin debit rate override, if set.
+    pub fn margin_rate(&self) -> Option<Rate> {
+        self.margin_rate
+    }
+
+    /// Current limit penetration fraction.
+    pub fn limit_penetration(&self) -> f64 {
+        self.limit_penetration
+    }
+
+    /// Current fractional slippage.
+    pub fn slippage(&self) -> f64 {
+        self.slippage
+    }
+
+    /// Current fee schedule.
+    pub fn fee(&self) -> Fee {
+        self.fee
     }
 
     /// Sets what `ticker` is: shares (the default), a future (feature
@@ -578,14 +746,14 @@ impl Config {
         self
     }
 
-    /// Uses bars of the finer `interval` to resolve margin calls inside a
-    /// bar: instead of assuming every price went straight to its worst,
-    /// the engine walks the finer bars in time order. Add them with
+    /// Uses bars of the finer `interval` to resolve fills, bracket exits and
+    /// margin calls inside a bar: instead of assuming the worst case, the
+    /// engine walks the finer bars in time order. Add them with
     /// [`Engine::add_intrabar_data`](crate::backtest::Engine::add_intrabar_data),
     /// or let [`Engine::fetch_data`](crate::backtest::Engine::fetch_data)
     /// try (Yahoo keeps 1-hour bars for about 2 years and minute bars for
     /// days). A bar whose finer bars are missing, or do not reach its high
-    /// or low, falls back to the worst case.
+    /// or low, falls back to the coarse-bar worst case.
     ///
     /// # Panics
     ///
