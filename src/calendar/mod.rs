@@ -209,42 +209,38 @@ impl Session {
     /// Position of `date` among its month's trading days, 1 for the first;
     /// `None` if `date` is not a trading day.
     pub fn trading_day_of_month(&self, date: Date) -> Option<u32> {
-        if !self.is_trading_day(date) {
-            return None;
-        }
-        let mut count = 0;
-        let mut day = month_start(date);
-        loop {
-            if self.is_trading_day(day) {
-                count += 1;
-            }
-            if day == date {
-                return Some(count);
-            }
-            day = day.next_day()?;
-        }
+        let (days, bit) = self.month_bits(date);
+        // Trading days from the 1st to `date`, both included.
+        (days & bit != 0).then(|| (days & (bit | (bit - 1))).count_ones())
     }
 
     /// Trading days after `date` until the end of its month, 0 on the
     /// month's last trading day; `None` if `date` is not a trading day.
     /// Uses the calendar only (holidays are known in advance), never data.
     pub fn trading_days_to_month_end(&self, date: Date) -> Option<u32> {
-        if !self.is_trading_day(date) {
-            return None;
-        }
-        let end = month_end(date);
-        let mut count = 0;
-        let mut day = date;
-        while let Some(next) = day.next_day() {
-            if next > end {
-                break;
+        let (days, bit) = self.month_bits(date);
+        (days & bit != 0).then(|| (days & !(bit | (bit - 1))).count_ones())
+    }
+
+    /// Trading days of `date`'s month as bits (bit `d - 1` for day `d`),
+    /// and `date`'s own bit.
+    fn month_bits(&self, date: Date) -> (u32, u32) {
+        let (year, month) = (date.year(), date.month());
+        let days = match self.calendar {
+            Calendar::Nyse => nyse::trading_days(year, month),
+            Calendar::Weekdays | Calendar::Every => {
+                let mut bits = 0;
+                for day in 1..=time::util::days_in_month(month, year) {
+                    if Date::from_calendar_date(year, month, day)
+                        .is_ok_and(|d| self.is_trading_day(d))
+                    {
+                        bits |= 1 << (day - 1);
+                    }
+                }
+                bits
             }
-            if self.is_trading_day(next) {
-                count += 1;
-            }
-            day = next;
-        }
-        Some(count)
+        };
+        (days, 1 << (date.day() - 1))
     }
 
     /// Civil date and time of `ts` in the exchange's zone, `None` if `ts`
@@ -301,6 +297,7 @@ fn utc_date(ts: i64) -> Date {
 }
 
 /// Last day of `date`'s month.
+#[cfg(test)]
 pub(crate) fn month_end(date: Date) -> Date {
     let (year, month) = (date.year(), date.month());
     let days = time::util::days_in_month(month, year);
@@ -308,6 +305,7 @@ pub(crate) fn month_end(date: Date) -> Date {
 }
 
 /// First day of `date`'s month.
+#[cfg(test)]
 pub(crate) fn month_start(date: Date) -> Date {
     Date::from_calendar_date(date.year(), date.month(), 1).unwrap_or(date)
 }
@@ -316,6 +314,54 @@ pub(crate) fn month_start(date: Date) -> Date {
 mod tests {
     use super::*;
     use time::macros::{date, datetime};
+
+    /// Every date of 1899 to 2205 (past both ends of the NYSE cache), on
+    /// every calendar: the month bits give what a day-by-day walk over the
+    /// rules gives.
+    #[test]
+    fn month_bits_match_a_day_by_day_walk() {
+        fn rule(s: &Session, d: Date) -> bool {
+            match s.calendar {
+                Calendar::Nyse => !is_weekend(d) && !nyse::is_holiday(d),
+                Calendar::Weekdays => !is_weekend(d),
+                Calendar::Every => true,
+            }
+        }
+        for calendar in [Calendar::Nyse, Calendar::Weekdays, Calendar::Every] {
+            let s = session(calendar);
+            let mut date = date!(1899 - 01 - 01);
+            while date <= date!(2205 - 12 - 31) {
+                let start = month_start(date);
+                let end = month_end(date);
+                let trades = rule(&s, date);
+                assert_eq!(s.is_trading_day(date), trades, "{date}");
+                let mut before = 0;
+                let mut after = 0;
+                let mut d = start;
+                while d <= end {
+                    if rule(&s, d) {
+                        if d <= date {
+                            before += 1;
+                        } else {
+                            after += 1;
+                        }
+                    }
+                    d = d.next_day().unwrap();
+                }
+                assert_eq!(
+                    s.trading_day_of_month(date),
+                    trades.then_some(before),
+                    "{date}"
+                );
+                assert_eq!(
+                    s.trading_days_to_month_end(date),
+                    trades.then_some(after),
+                    "{date}"
+                );
+                date = date.next_day().unwrap();
+            }
+        }
+    }
 
     /// UTC seconds of a wall-clock time written in UTC.
     fn utc(dt: time::PrimitiveDateTime) -> i64 {

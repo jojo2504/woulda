@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.6.1
+
+### Performance
+- **Unaligned timelines**: `Run::advance` reads a per-slot bitmap of which tickers have a bar (built once per `PreparedData`, 1 bit per ticker) instead of loading one 64-byte `Bar` per ticker per slot; branch-free, without bounds checks.
+- **Corporate actions**: one merged `(timestamp, ticker)` list consumed with a single cursor, O(actions) instead of a visit to every ticker on every slot; due actions are still applied ticker by ticker in time order.
+- **Position cap**: `cap_entries` and `apply` use ticker-indexed generation-stamped sets and reused buffers instead of list scans (`contains`, `position`, reverse `find`) and per-call `partition`s, linear instead of quadratic in the slot's entries; `CancelAll` and isolated liquidations filter the book in place.
+- **Cash rate**: `resolve_rate` finds the rate ticker once per run instead of by name on every slot.
+- **NYSE calendar**: trading days cached as a 31-bit mask per month (1900 to 2200, filled per year on first use); `is_trading_day`, `Session::trading_day_of_month` and `trading_days_to_month_end` are a bit test and a popcount instead of a walk over the month through the holiday rules.
+
+### Added
+- `View::equity`, `View::gross_exposure`, `View::open_positions`: the portfolio totals, computed once per slot (the portfolio cannot change while rules run), instead of an O(tickers) sum per call.
+- `Series::ticker` (the series' id in its market) and `Market::name`.
+- `calendar::nyse::trading_days(year, month)`.
+
+No behaviour, serde or breaking API changes: results are identical.
+
 ## 0.6.0
 
 ### Breaking Changes

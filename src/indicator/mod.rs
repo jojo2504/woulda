@@ -158,12 +158,18 @@ impl<'a> Market<'a> {
         self.names.iter().position(|&n| n == name).map(TickerId)
     }
 
+    /// Symbol of a ticker id, if the run has it.
+    pub fn name(&self, ticker: TickerId) -> Option<Ticker> {
+        self.names.get(ticker.0).copied()
+    }
+
     /// Every bar of one ticker, with this market attached.
     pub fn series(&self, ticker: TickerId) -> Option<Series<'a>> {
         Some(Series {
             bars: self.data.get(ticker.0)?,
             market: Some(*self),
             memo: self.memos.get(ticker.0),
+            ticker: Some(ticker),
         })
     }
 }
@@ -178,6 +184,8 @@ pub struct Series<'a> {
     bars: &'a [Bar],
     market: Option<Market<'a>>,
     memo: Option<&'a Memo>,
+    /// Id of the ticker in `market`, when it came from one.
+    ticker: Option<TickerId>,
 }
 
 /// Fast non-cryptographic hasher for internal indicator memo tables.
@@ -364,6 +372,7 @@ impl<'a> Series<'a> {
             bars,
             market: None,
             memo: None,
+            ticker: None,
         }
     }
 
@@ -381,6 +390,13 @@ impl<'a> Series<'a> {
     /// The market, during a backtest.
     pub fn market(&self) -> Option<Market<'a>> {
         self.market
+    }
+
+    /// Id of this ticker in [`market`](Self::market) (the same as
+    /// [`View::ticker`](crate::backtest::View::ticker) during the run),
+    /// `None` without a market.
+    pub fn ticker(&self) -> Option<TickerId> {
+        self.ticker
     }
 }
 
@@ -1979,6 +1995,7 @@ mod tests {
                     aligned_cursor: i + 1,
                     portfolio: &portfolio,
                     pending: &[],
+                    totals: Default::default(),
                 };
                 let view = crate::backtest::ctx::View::new(
                     &slot,
