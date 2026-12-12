@@ -1,7 +1,9 @@
 //! Stochastic oscillator.
 
+use std::collections::VecDeque;
+
 use crate::data::{Bar, BarData};
-use crate::indicator::{Indicator, finite, last_n, mean};
+use crate::indicator::{Indicator, Series, finite, last_n, mean};
 
 /// Stochastic oscillator.
 ///
@@ -93,6 +95,89 @@ impl Indicator for Stochastic {
             k: *k_values.last()?,
             d: finite(mean(k_values.get(tail..)?)?)?,
         })
+    }
+
+    /// O(n) single pass via monotonic deques for HH/LL (eliminating O(n * k_period)
+    /// work and per-bar Vec allocations while remaining bit-exact with `value`).
+    fn history(&self, series: &Series<'_>) -> Vec<Option<StochasticOutput>> {
+        let n = series.len();
+        let warmup = self.warm_up();
+        if n < warmup {
+            return vec![None; n];
+        }
+        let kp = self.k_period;
+        let ks = self.k_smooth;
+        let dp = self.d_period;
+
+        let mut raw = Vec::with_capacity(n);
+        let mut good_run = Vec::with_capacity(n);
+        let mut hi_q: VecDeque<(usize, f64)> = VecDeque::with_capacity(kp);
+        let mut lo_q: VecDeque<(usize, f64)> = VecDeque::with_capacity(kp);
+        let mut run = 0usize;
+        for (i, b) in series.iter().enumerate() {
+            let (h, l, c) = (b.high(), b.low(), b.close());
+            if h.is_finite() && l.is_finite() && c.is_finite() {
+                while hi_q.back().is_some_and(|&(_, v)| v <= h) {
+                    hi_q.pop_back();
+                }
+                hi_q.push_back((i, h));
+                while lo_q.back().is_some_and(|&(_, v)| v >= l) {
+                    lo_q.pop_back();
+                }
+                lo_q.push_back((i, l));
+                run += 1;
+            } else {
+                hi_q.clear();
+                lo_q.clear();
+                run = 0;
+            }
+            good_run.push(run);
+            let start = (i + 1).saturating_sub(kp);
+            while hi_q.front().is_some_and(|&(j, _)| j < start) {
+                hi_q.pop_front();
+            }
+            while lo_q.front().is_some_and(|&(j, _)| j < start) {
+                lo_q.pop_front();
+            }
+            if run >= kp {
+                let high = hi_q.front().unwrap().1;
+                let low = lo_q.front().unwrap().1;
+                let v = if high == low {
+                    50.0
+                } else {
+                    100.0 * (c - low) / (high - low)
+                };
+                raw.push(if v.is_finite() { v } else { f64::NAN });
+            } else {
+                raw.push(f64::NAN);
+            }
+        }
+
+        let mut k_vals = vec![f64::NAN; n];
+        let k_start = kp + ks - 2;
+        for i in k_start..n {
+            if good_run[i] >= kp + ks - 1
+                && let Some(m) = mean(&raw[i + 1 - ks..=i])
+            {
+                k_vals[i] = m;
+            }
+        }
+
+        let mut out = Vec::with_capacity(n);
+        out.resize(warmup - 1, None);
+        for i in (warmup - 1)..n {
+            if good_run[i] >= warmup {
+                let k = k_vals[i];
+                let d = mean(&k_vals[i + 1 - dp..=i]);
+                out.push(match (finite(k), d) {
+                    (Some(k), Some(d)) => Some(StochasticOutput { k, d }),
+                    _ => None,
+                });
+            } else {
+                out.push(None);
+            }
+        }
+        out
     }
 }
 

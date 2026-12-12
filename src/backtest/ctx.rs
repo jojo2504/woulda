@@ -13,13 +13,18 @@ pub const KNOWN_AT_TOLERANCE: i64 = 60;
 
 /// What a rule asked for during one step. Applied in order once every
 /// ticker has decided, and withdrawn if the rule fails.
-#[derive(Debug, Clone, Copy, PartialEq)]
+///
+/// Bracket legs are boxed out-of-line so plain `Submit` stays 80 bytes instead
+/// of 120 bytes (zero heap allocation for non-bracket orders).
+#[derive(Debug, PartialEq)]
 pub(crate) enum Action {
-    /// Add an order to the book.
-    Submit {
+    /// Add a plain order to the book.
+    Submit { id: OrderId, order: Order },
+    /// Add a bracket entry order with exit legs to the book.
+    SubmitBracket {
         id: OrderId,
         order: Order,
-        legs: Option<Legs>,
+        legs: Box<Legs>,
     },
     /// Remove one open order.
     Cancel(OrderId),
@@ -31,6 +36,22 @@ pub(crate) enum Action {
     Priority(TickerId, f64),
 }
 
+/// Slot-invariant context shared across every ticker evaluated on one slot.
+///
+/// Kept behind a single pointer inside [`View`] so `View` shrinks from 144 bytes
+/// to 40 bytes and per-ticker setup writes only 4 fields instead of 15.
+pub(crate) struct SlotView<'a> {
+    pub timestamp: i64,
+    pub config: &'a Config,
+    pub fx: &'a [Option<f64>],
+    pub data: &'a [Vec<Bar>],
+    pub cursors: &'a [usize],
+    /// Non-zero when all tickers are aligned and none are delisted (`slot_idx + 1`).
+    pub aligned_cursor: usize,
+    pub portfolio: &'a Portfolio,
+    pub pending: &'a [Pending],
+}
+
 /// What a rule sees on one bar: one ticker, one slot, read only.
 ///
 /// Everything here is as of the close of the current slot. Every ticker's
@@ -38,17 +59,12 @@ pub(crate) enum Action {
 /// [`Rule`](crate::rule::Rule)s get a `View`; [`Payable`](crate::rule::Payable)s
 /// get a [`Ctx`], which derefs to it and can also trade.
 pub struct View<'a> {
-    timestamp: i64,
     ticker: TickerId,
-    config: &'a Config,
-    names: &'a [Ticker],
-    fx: &'a [Option<f64>],
-    data: &'a [Vec<Bar>],
-    cursors: &'a [usize],
     /// Bars of the current ticker so far, computed once.
     own: &'a [Bar],
-    portfolio: &'a Portfolio,
-    pending: &'a [Pending],
+    slot: &'a SlotView<'a>,
+    /// Whether `ticker` has at least one order in `pending`.
+    has_pending: bool,
 }
 
 /// What a [`Payable`](crate::rule::Payable) gets: the [`View`] (through
@@ -61,6 +77,7 @@ pub struct View<'a> {
 pub struct Ctx<'a> {
     view: View<'a>,
     actions: &'a mut Vec<Action>,
+    base: usize,
     next_id: &'a mut OrderId,
 }
 
@@ -73,46 +90,35 @@ impl<'a> std::ops::Deref for Ctx<'a> {
 }
 
 impl<'a> View<'a> {
-    #[allow(clippy::too_many_arguments)]
+    #[inline]
     pub(crate) fn new(
-        timestamp: i64,
+        slot: &'a SlotView<'a>,
         ticker: TickerId,
-        config: &'a Config,
-        fx: &'a [Option<f64>],
-        data: &'a [Vec<Bar>],
-        cursors: &'a [usize],
-        portfolio: &'a Portfolio,
-        pending: &'a [Pending],
+        own: &'a [Bar],
+        has_pending: bool,
     ) -> Self {
-        let own = match (data.get(ticker.0), cursors.get(ticker.0)) {
-            (Some(bars), Some(&n)) => bars.get(..n).unwrap_or_default(),
-            _ => &[],
-        };
         Self {
-            timestamp,
             ticker,
-            config,
-            names: &config.ticker,
-            fx,
-            data,
-            cursors,
             own,
-            portfolio,
-            pending,
+            slot,
+            has_pending,
         }
     }
 
     /// Current slot, UTC seconds.
+    #[inline]
     pub fn timestamp(&self) -> i64 {
-        self.timestamp
+        self.slot.timestamp
     }
 
     /// Ticker this call is for.
+    #[inline]
     pub fn ticker(&self) -> TickerId {
         self.ticker
     }
 
     /// Symbol of [`ticker`](Self::ticker).
+    #[inline]
     pub fn ticker_name(&self) -> Ticker {
         self.name(self.ticker).unwrap_or_default()
     }
@@ -120,11 +126,13 @@ impl<'a> View<'a> {
     /// Bars of the current ticker, oldest first, warm-up included. The last
     /// one is the current bar. Only real bars: a slot where this ticker had
     /// no bar is absent, not filled in.
+    #[inline]
     pub fn series(&self) -> &'a [Bar] {
         self.own
     }
 
     /// Current bar.
+    #[inline]
     pub fn bar(&self) -> Option<&'a Bar> {
         self.own.last()
     }
@@ -137,10 +145,10 @@ impl<'a> View<'a> {
     /// European rule does not see the same day's US bar, which closes
     /// later; a US rule sees the European one.
     pub fn series_of(&self, ticker: TickerId) -> &'a [Bar] {
-        let bars = self.raw_series(ticker);
         if ticker == self.ticker {
-            return bars;
+            return self.own;
         }
+        let bars = self.raw_series(ticker);
         let Some(now) = self.bar().map(Bar::known_at) else {
             return bars;
         };
@@ -151,8 +159,14 @@ impl<'a> View<'a> {
     /// Bars of a ticker up to the current slot, regardless of when they
     /// were complete.
     fn raw_series(&self, ticker: TickerId) -> &'a [Bar] {
-        let data: &'a [Vec<Bar>] = self.data;
-        match (data.get(ticker.0), self.cursors.get(ticker.0)) {
+        let data: &'a [Vec<Bar>] = self.slot.data;
+        if self.slot.aligned_cursor != 0 {
+            return data
+                .get(ticker.0)
+                .and_then(|bars| bars.get(..self.slot.aligned_cursor))
+                .unwrap_or_default();
+        }
+        match (data.get(ticker.0), self.slot.cursors.get(ticker.0)) {
             (Some(bars), Some(&n)) => bars.get(..n).unwrap_or_default(),
             _ => &[],
         }
@@ -160,37 +174,51 @@ impl<'a> View<'a> {
 
     /// Id of a ticker symbol, if the config lists it.
     pub fn ticker_id(&self, name: &str) -> Option<TickerId> {
-        self.names.iter().position(|&n| n == name).map(TickerId)
+        self.slot
+            .config
+            .ticker
+            .iter()
+            .position(|&n| n == name)
+            .map(TickerId)
     }
 
     /// Symbol of a ticker id.
     pub fn name(&self, ticker: TickerId) -> Option<Ticker> {
-        self.names.get(ticker.0).copied()
+        self.slot.config.ticker.get(ticker.0).copied()
     }
 
     /// Every ticker in the config, references included, in id order.
     pub fn tickers(&self) -> impl Iterator<Item = (TickerId, Ticker)> + 'a {
-        let names: &'a [Ticker] = self.names;
+        let names: &'a [Ticker] = &self.slot.config.ticker;
         names.iter().enumerate().map(|(i, &n)| (TickerId(i), n))
     }
 
     /// Cash and positions, as of the close of the current slot.
+    #[inline]
     pub fn portfolio(&self) -> &'a Portfolio {
-        self.portfolio
+        self.slot.portfolio
     }
 
     /// Orders of the current ticker waiting in the book, submitted on
     /// earlier slots.
+    #[inline]
     pub fn pending_orders(&self) -> impl Iterator<Item = OpenOrder> + 'a {
-        self.all_pending_orders().filter({
-            let ticker = self.ticker;
-            move |o| o.order.ticker == ticker
-        })
+        let pending: &'a [Pending] = if self.has_pending {
+            self.slot.pending
+        } else {
+            &[]
+        };
+        let ticker = self.ticker;
+        pending
+            .iter()
+            .filter(move |p| p.order.ticker == ticker)
+            .map(Pending::view)
     }
 
     /// Orders of every ticker waiting in the book.
+    #[inline]
     pub fn all_pending_orders(&self) -> impl Iterator<Item = OpenOrder> + 'a {
-        let pending: &'a [Pending] = self.pending;
+        let pending: &'a [Pending] = self.slot.pending;
         pending.iter().map(Pending::view)
     }
 
@@ -198,7 +226,7 @@ impl<'a> View<'a> {
     /// the current close. 1 for base-currency tickers. `None` before the
     /// first exchange rate bar.
     pub fn fx(&self, ticker: TickerId) -> Option<f64> {
-        self.fx.get(ticker.0).copied().flatten()
+        self.slot.fx.get(ticker.0).copied().flatten()
     }
 
     /// Units of `ticker` (shares or contracts) worth `value` of notional in
@@ -222,7 +250,7 @@ impl<'a> View<'a> {
     /// when flat, not on margin, or never liquidated (a long that survives
     /// a price of 0).
     pub fn liquidation_price(&self, ticker: TickerId) -> Option<f64> {
-        crate::backtest::margin::liquidation_price(self.config, self.portfolio, ticker.0)
+        crate::backtest::margin::liquidation_price(self.slot.config, self.slot.portfolio, ticker.0)
     }
 
     /// Units to trade so that hitting a stop `stop_distance` away (in the
@@ -242,7 +270,8 @@ impl<'a> View<'a> {
     /// Units of the underlying per unit of `ticker`'s quantity: 1 for
     /// shares, the contract multiplier for futures.
     pub fn multiplier(&self, ticker: TickerId) -> f64 {
-        self.config
+        self.slot
+            .config
             .instrument
             .get(ticker.0)
             .map_or(1.0, |i| i.multiplier())
@@ -253,7 +282,7 @@ impl<'a> View<'a> {
     fn round(&self, quantity: f64) -> f64 {
         if !quantity.is_finite() {
             0.0
-        } else if self.config.fractional {
+        } else if self.slot.config.fractional {
             quantity
         } else {
             quantity.trunc()
@@ -262,19 +291,46 @@ impl<'a> View<'a> {
 }
 
 impl<'a> Ctx<'a> {
+    #[inline]
     pub(crate) fn new(
         view: View<'a>,
         actions: &'a mut Vec<Action>,
         next_id: &'a mut OrderId,
     ) -> Self {
+        let base = actions.len();
         Self {
             view,
             actions,
+            base,
             next_id,
         }
     }
 
+    /// Rebinds this [`Ctx`] to another ticker on the same slot, updating only
+    /// the 4 per-ticker fields and returning the action mark for rollback.
+    #[inline]
+    pub(crate) fn reset_ticker(
+        &mut self,
+        ticker: TickerId,
+        own: &'a [Bar],
+        has_pending: bool,
+    ) -> usize {
+        self.view.ticker = ticker;
+        self.view.own = own;
+        self.view.has_pending = has_pending;
+        let mark = self.actions.len();
+        self.base = mark;
+        mark
+    }
+
+    /// Rolls back actions pushed since `mark`.
+    #[inline]
+    pub(crate) fn truncate_to(&mut self, mark: usize) {
+        self.actions.truncate(mark);
+    }
+
     /// The read-only part, for calling [`Rule`](crate::rule::Rule)s.
+    #[inline]
     pub fn view(&self) -> &View<'a> {
         &self.view
     }
@@ -284,27 +340,41 @@ impl<'a> Ctx<'a> {
     ///
     /// If this rule, or a rule that contains it, ends up failing, the order
     /// is withdrawn (see [`Stop`](crate::rule::Stop)) and the id is unused.
+    #[inline]
     pub fn submit(&mut self, order: Order) -> OrderId {
-        self.push_submit(order, None)
+        let id = *self.next_id;
+        *self.next_id += 1;
+        self.actions.push(Action::Submit { id, order });
+        id
     }
 
     /// Submits an entry order with exit orders attached, and returns the
     /// entry's id. See [`Bracket`].
+    #[inline]
     pub fn submit_bracket(&mut self, bracket: Bracket) -> OrderId {
-        let legs = Legs {
+        let id = *self.next_id;
+        *self.next_id += 1;
+        let legs = Box::new(Legs {
             take_profit: bracket.take_profit,
             stop_loss: bracket.stop_loss,
-        };
-        self.push_submit(bracket.entry, Some(legs))
+        });
+        self.actions.push(Action::SubmitBracket {
+            id,
+            order: bracket.entry,
+            legs,
+        });
+        id
     }
 
     /// Market buy of the current ticker.
+    #[inline]
     pub fn buy(&mut self, quantity: f64) -> OrderId {
         self.submit(Order::market(self.ticker, Side::Buy, quantity))
     }
 
     /// Market sell of the current ticker. Beyond the position held, it
     /// opens a short (margin accounts only).
+    #[inline]
     pub fn sell(&mut self, quantity: f64) -> OrderId {
         self.submit(Order::market(self.ticker, Side::Sell, quantity))
     }
@@ -347,7 +417,7 @@ impl<'a> Ctx<'a> {
     /// Returns that order's id, or `None` if already flat.
     pub fn close_position(&mut self) -> Option<OrderId> {
         self.cancel_all();
-        let quantity = self.portfolio.position(self.ticker).quantity();
+        let quantity = self.view.portfolio().position(self.ticker).quantity();
         if quantity > 0.0 {
             Some(
                 self.submit(
@@ -375,7 +445,7 @@ impl<'a> Ctx<'a> {
     /// Market buy of `fraction` of the equity in the current ticker, e.g.
     /// `0.1` for 10%. `None` if that rounds to no share.
     pub fn buy_percent(&mut self, fraction: f64) -> Option<OrderId> {
-        self.buy_value(self.portfolio.equity() * fraction)
+        self.buy_value(self.view.portfolio().equity() * fraction)
     }
 
     /// Market order that brings the current ticker to `fraction` of the
@@ -383,8 +453,8 @@ impl<'a> Ctx<'a> {
     /// flat. Open orders are not counted; cancel them first if needed.
     /// `None` if already at the target, to the nearest share.
     pub fn target_percent(&mut self, fraction: f64) -> Option<OrderId> {
-        let target = self.shares_for(self.ticker, self.portfolio.equity() * fraction);
-        let delta = target - self.portfolio.position(self.ticker).quantity();
+        let target = self.shares_for(self.ticker, self.view.portfolio().equity() * fraction);
+        let delta = target - self.view.portfolio().position(self.ticker).quantity();
         let delta = self.round(delta);
         if delta > 0.0 {
             Some(self.buy(delta))
@@ -398,19 +468,14 @@ impl<'a> Ctx<'a> {
     /// Actions so far in this step. Save it before running a sub-rule, then
     /// pass it to [`truncate_orders`](Self::truncate_orders) to withdraw
     /// what that sub-rule asked for.
+    #[inline]
     pub fn orders_len(&self) -> usize {
-        self.actions.len()
+        self.actions.len() - self.base
     }
 
     /// Withdraws the actions after `mark` in this step.
+    #[inline]
     pub fn truncate_orders(&mut self, mark: usize) {
-        self.actions.truncate(mark);
-    }
-
-    fn push_submit(&mut self, order: Order, legs: Option<Legs>) -> OrderId {
-        let id = *self.next_id;
-        *self.next_id += 1;
-        self.actions.push(Action::Submit { id, order, legs });
-        id
+        self.actions.truncate(self.base + mark);
     }
 }

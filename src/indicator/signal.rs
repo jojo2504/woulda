@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::backtest::config::Ticker;
 use crate::backtest::ctx::View;
 use crate::data::Bar;
-use crate::indicator::{Indicator, Series, cached_history, memoize};
+use crate::indicator::{Indicator, Series, cached_history, memoize_signal};
 use crate::rule::{Rule, State};
 
 /// One flag per bar, packed in bits: a strategy search keeps one per
@@ -19,28 +19,215 @@ pub struct Bits {
 
 impl Bits {
     /// Packs `flags`.
-    pub fn from_flags(flags: impl ExactSizeIterator<Item = bool>) -> Self {
+    pub fn from_flags(mut flags: impl ExactSizeIterator<Item = bool>) -> Self {
         let len = flags.len();
-        let mut words = vec![0u64; len.div_ceil(64)];
-        for (i, flag) in flags.enumerate() {
-            words[i / 64] |= u64::from(flag) << (i % 64);
+        let n_words = len.div_ceil(64);
+        let mut words = Vec::with_capacity(n_words);
+        let full = len / 64;
+        for _ in 0..full {
+            let mut word = 0u64;
+            for bit in 0..64 {
+                if let Some(true) = flags.next() {
+                    word |= 1u64 << bit;
+                }
+            }
+            words.push(word);
+        }
+        let rem = len % 64;
+        if rem > 0 {
+            let mut word = 0u64;
+            for bit in 0..rem {
+                if let Some(true) = flags.next() {
+                    word |= 1u64 << bit;
+                }
+            }
+            words.push(word);
         }
         Self { words, len }
     }
 
     /// Flag `i`, or `None` past the end.
+    #[inline]
     pub fn get(&self, i: usize) -> Option<bool> {
-        (i < self.len).then(|| self.words[i / 64] >> (i % 64) & 1 == 1)
+        (i < self.len).then(|| (self.words[i >> 6] >> (i & 63)) & 1 == 1)
+    }
+
+    /// Packed 64-bit word for bars `word_idx * 64 .. (word_idx + 1) * 64`,
+    /// or `None` if this word starts at or past `len`. Bits past `len` in
+    /// the final partial word are `0`.
+    #[inline]
+    pub(crate) fn word_at(&self, word_idx: usize) -> Option<u64> {
+        self.words.get(word_idx).copied()
     }
 
     /// Number of flags.
+    #[inline]
     pub fn len(&self) -> usize {
         self.len
     }
 
     /// Whether there is no flag.
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+}
+
+/// Packs a stateless per-bar ordered predicate `pred(a[i], b[i])` into [`Bits`]
+/// branchlessly (`None` maps to `NaN`, which makes `<` / `>` false in IEEE 754).
+#[inline]
+fn pack_stateless(a: &[Option<f64>], b: &[Option<f64>], pred: impl Fn(f64, f64) -> bool) -> Bits {
+    let len = a.len().min(b.len());
+    let n_words = len.div_ceil(64);
+    let mut words = Vec::with_capacity(n_words);
+    let a = &a[..len];
+    let b = &b[..len];
+    let full = len / 64;
+    for w in 0..full {
+        let base = w * 64;
+        let ac = &a[base..base + 64];
+        let bc = &b[base..base + 64];
+        let mut word = 0u64;
+        for bit in 0..64 {
+            let av = ac[bit].unwrap_or(f64::NAN);
+            let bv = bc[bit].unwrap_or(f64::NAN);
+            word |= u64::from(pred(av, bv)) << bit;
+        }
+        words.push(word);
+    }
+    let rem = len % 64;
+    if rem > 0 {
+        let base = full * 64;
+        let mut word = 0u64;
+        for bit in 0..rem {
+            let av = a[base + bit].unwrap_or(f64::NAN);
+            let bv = b[base + bit].unwrap_or(f64::NAN);
+            word |= u64::from(pred(av, bv)) << bit;
+        }
+        words.push(word);
+    }
+    Bits { words, len }
+}
+
+/// Packs a crossing predicate `(prev, now) -> bool` into [`Bits`] branchlessly,
+/// carrying `prev` in registers (`None` maps to `NaN`, making ordered comparisons false).
+#[inline]
+fn pack_crossing(
+    a: &[Option<f64>],
+    b: &[Option<f64>],
+    pred: impl Fn((f64, f64), (f64, f64)) -> bool,
+) -> Bits {
+    let len = a.len().min(b.len());
+    let n_words = len.div_ceil(64);
+    let mut words = Vec::with_capacity(n_words);
+    let a = &a[..len];
+    let b = &b[..len];
+    let mut pa = f64::NAN;
+    let mut pb = f64::NAN;
+    let full = len / 64;
+    for w in 0..full {
+        let base = w * 64;
+        let ac = &a[base..base + 64];
+        let bc = &b[base..base + 64];
+        let mut word = 0u64;
+        for bit in 0..64 {
+            let na = ac[bit].unwrap_or(f64::NAN);
+            let nb = bc[bit].unwrap_or(f64::NAN);
+            word |= u64::from(pred((pa, pb), (na, nb))) << bit;
+            pa = na;
+            pb = nb;
+        }
+        words.push(word);
+    }
+    let rem = len % 64;
+    if rem > 0 {
+        let base = full * 64;
+        let mut word = 0u64;
+        for bit in 0..rem {
+            let na = a[base + bit].unwrap_or(f64::NAN);
+            let nb = b[base + bit].unwrap_or(f64::NAN);
+            word |= u64::from(pred((pa, pb), (na, nb))) << bit;
+            pa = na;
+            pb = nb;
+        }
+        words.push(word);
+    }
+    Bits { words, len }
+}
+
+/// Packs a stateless predicate `pred(a[i], c)` against a scalar constant `c`
+/// into [`Bits`] branchlessly without allocating a constant history vector.
+#[inline]
+fn pack_stateless_const(a: &[Option<f64>], c: f64, pred: impl Fn(f64, f64) -> bool) -> Bits {
+    let len = a.len();
+    let n_words = len.div_ceil(64);
+    let mut words = Vec::with_capacity(n_words);
+    let full = len / 64;
+    for w in 0..full {
+        let ac = &a[w * 64..w * 64 + 64];
+        let mut word = 0u64;
+        for bit in 0..64 {
+            let av = ac[bit].unwrap_or(f64::NAN);
+            word |= u64::from(pred(av, c)) << bit;
+        }
+        words.push(word);
+    }
+    let rem = len % 64;
+    if rem > 0 {
+        let base = full * 64;
+        let mut word = 0u64;
+        for bit in 0..rem {
+            let av = a[base + bit].unwrap_or(f64::NAN);
+            word |= u64::from(pred(av, c)) << bit;
+        }
+        words.push(word);
+    }
+    Bits { words, len }
+}
+
+/// Packs a crossing predicate against a scalar constant `c` into [`Bits`]
+/// branchlessly, without allocating a constant history vector.
+#[inline]
+fn pack_crossing_const(
+    a: &[Option<f64>],
+    c: f64,
+    pred: impl Fn((f64, f64), (f64, f64)) -> bool,
+) -> Bits {
+    let len = a.len();
+    let n_words = len.div_ceil(64);
+    let mut words = Vec::with_capacity(n_words);
+    let mut prev = f64::NAN;
+    let full = len / 64;
+    for w in 0..full {
+        let ac = &a[w * 64..w * 64 + 64];
+        let mut word = 0u64;
+        for bit in 0..64 {
+            let now = ac[bit].unwrap_or(f64::NAN);
+            word |= u64::from(pred((prev, c), (now, c))) << bit;
+            prev = now;
+        }
+        words.push(word);
+    }
+    let rem = len % 64;
+    if rem > 0 {
+        let base = full * 64;
+        let mut word = 0u64;
+        for bit in 0..rem {
+            let now = a[base + bit].unwrap_or(f64::NAN);
+            word |= u64::from(pred((prev, c), (now, c))) << bit;
+            prev = now;
+        }
+        words.push(word);
+    }
+    Bits { words, len }
+}
+
+/// All-false [`Bits`] of length `len` (used when one side is a non-finite constant).
+#[inline]
+fn empty_bits(len: usize) -> Bits {
+    Bits {
+        words: vec![0u64; len.div_ceil(64)],
+        len,
     }
 }
 
@@ -55,13 +242,8 @@ pub struct SignalState {
 
 impl State for SignalState {}
 
-/// Both sides at bar `i` of `a` and `b`, if defined.
-fn pair_at(a: &[Option<f64>], b: &[Option<f64>], i: usize) -> Option<(f64, f64)> {
-    Some(((*a.get(i)?)?, (*b.get(i)?)?))
-}
-
 macro_rules! signal {
-    ($(#[$doc:meta])* $name:ident, |$now:ident, $prev:ident| $body:expr) => {
+    ($(#[$doc:meta])* $name:ident, |$now:ident, $prev:ident| $body:expr, pack: $pack:expr, pack_rc: $pack_rc:expr, pack_lc: $pack_lc:expr) => {
         $(#[$doc])*
         #[derive(Debug, Clone, Copy)]
         pub struct $name<A, B> {
@@ -88,6 +270,7 @@ macro_rules! signal {
         {
             /// Whether the rule passes on the last bar of `series`: the
             /// precomputed flag when `prepare` covered that bar, else computed.
+            #[inline]
             fn passes(&self, state: &SignalState, series: &[Bar]) -> bool {
                 match state.passes.get(series.len().wrapping_sub(1)) {
                     Some(p) => p,
@@ -113,6 +296,7 @@ macro_rules! signal {
         {
             type State = SignalState;
 
+            #[inline]
             fn holds(&self, view: &View<'_>, state: &mut SignalState) -> bool {
                 self.passes(state, view.series())
             }
@@ -123,29 +307,57 @@ macro_rules! signal {
             }
 
             // Once prepared, the result of every bar is known.
+            #[inline]
             fn known(&self, state: &SignalState, i: usize) -> Option<bool> {
                 state.passes.get(i)
             }
 
+            #[inline]
+            fn __known_word(&self, state: &SignalState, word_idx: usize) -> Option<u64> {
+                state.passes.word_at(word_idx)
+            }
+
             fn prepare(&self, series: &Series<'_>, state: &mut SignalState) {
                 let flags = || {
+                    if let Some(rc) = self.b.__constant() {
+                        return match rc {
+                            None => empty_bits(series.len()),
+                            Some(c) => {
+                                let a = cached_history(&self.a, series);
+                                let packer: fn(&[Option<f64>], f64) -> Bits = $pack_rc;
+                                packer(&a, c)
+                            }
+                        };
+                    }
+                    if let Some(lc) = self.a.__constant() {
+                        return match lc {
+                            None => empty_bits(series.len()),
+                            Some(c) => {
+                                let b = cached_history(&self.b, series);
+                                let packer: fn(f64, &[Option<f64>]) -> Bits = $pack_lc;
+                                packer(c, &b)
+                            }
+                        };
+                    }
                     let a = cached_history(&self.a, series);
                     let b = cached_history(&self.b, series);
-                    Bits::from_flags((0..series.len()).map(|i| {
-                        let prev = i.checked_sub(1).and_then(|p| pair_at(&a, &b, p));
-                        Self::decide(pair_at(&a, &b, i), prev)
-                    }))
+                    let packer: fn(&[Option<f64>], &[Option<f64>]) -> Bits = $pack;
+                    packer(&a, &b)
                 };
-                state.passes = match (self.a.key(), self.b.key()) {
+                state.passes = match (self.a.__memo_key(), self.b.__memo_key()) {
                     (Some(a), Some(b)) => {
-                        // Keys alone can match across types (`Sma(20)` and
-                        // `Ema(20)`): the full types are part of the key.
-                        let key = format!(
-                            "{}={a}|{}={b}",
+                        let mut key = String::with_capacity(a.len() + b.len() + 1);
+                        key.push_str(&a);
+                        key.push('|');
+                        key.push_str(&b);
+                        memoize_signal(
+                            series,
+                            stringify!($name),
                             std::any::type_name::<A>(),
-                            std::any::type_name::<B>()
-                        );
-                        memoize(series, stringify!($name), key, flags)
+                            std::any::type_name::<B>(),
+                            key,
+                            flags,
+                        )
                     }
                     _ => Arc::new(flags()),
                 };
@@ -157,25 +369,37 @@ macro_rules! signal {
 signal!(
     /// See [`Indicator::above`].
     Above,
-    |now, _prev| now.is_some_and(|(a, b)| a > b)
+    |now, _prev| now.is_some_and(|(a, b)| a > b),
+    pack: |a, b| pack_stateless(a, b, |x, y| x > y),
+    pack_rc: |a, c| pack_stateless_const(a, c, |x, y| x > y),
+    pack_lc: |c, b| pack_stateless_const(b, c, |y, x| x > y)
 );
 
 signal!(
     /// See [`Indicator::below`].
     Below,
-    |now, _prev| now.is_some_and(|(a, b)| a < b)
+    |now, _prev| now.is_some_and(|(a, b)| a < b),
+    pack: |a, b| pack_stateless(a, b, |x, y| x < y),
+    pack_rc: |a, c| pack_stateless_const(a, c, |x, y| x < y),
+    pack_lc: |c, b| pack_stateless_const(b, c, |y, x| x < y)
 );
 
 signal!(
     /// See [`Indicator::crosses_above`].
     CrossesAbove,
-    |now, prev| matches!((prev, now), (Some((pa, pb)), Some((na, nb))) if pa <= pb && na > nb)
+    |now, prev| matches!((prev, now), (Some((pa, pb)), Some((na, nb))) if pa <= pb && na > nb),
+    pack: |a, b| pack_crossing(a, b, |(pa, pb), (na, nb)| (pa <= pb) & (na > nb)),
+    pack_rc: |a, c| pack_crossing_const(a, c, |(pa, pb), (na, nb)| (pa <= pb) & (na > nb)),
+    pack_lc: |c, b| pack_crossing_const(b, c, |(pb, pa), (nb, na)| (pa <= pb) & (na > nb))
 );
 
 signal!(
     /// See [`Indicator::crosses_below`].
     CrossesBelow,
-    |now, prev| matches!((prev, now), (Some((pa, pb)), Some((na, nb))) if pa >= pb && na < nb)
+    |now, prev| matches!((prev, now), (Some((pa, pb)), Some((na, nb))) if pa >= pb && na < nb),
+    pack: |a, b| pack_crossing(a, b, |(pa, pb), (na, nb)| (pa >= pb) & (na < nb)),
+    pack_rc: |a, c| pack_crossing_const(a, c, |(pa, pb), (na, nb)| (pa >= pb) & (na < nb)),
+    pack_lc: |c, b| pack_crossing_const(b, c, |(pb, pa), (nb, na)| (pa >= pb) & (na < nb))
 );
 
 #[cfg(test)]

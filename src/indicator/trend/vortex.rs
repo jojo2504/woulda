@@ -1,7 +1,7 @@
 //! Vortex indicator.
 
 use crate::data::{Bar, BarData};
-use crate::indicator::{Indicator, finite, last_n, true_ranges};
+use crate::indicator::{Indicator, Series, finite, last_n, true_ranges};
 
 /// Vortex indicator: upward and downward movement over `period` bars,
 /// relative to the true range.
@@ -63,6 +63,39 @@ impl Indicator for Vortex {
             plus: finite(plus / tr)?,
             minus: finite(minus / tr)?,
         })
+    }
+
+    /// Precomputes `(TR, VM+, VM-)` once, eliminating per-bar `true_ranges`
+    /// allocations while remaining bit-exact with `value`.
+    fn history(&self, series: &Series<'_>) -> Vec<Option<VortexOutput>> {
+        let n = series.len();
+        let p = self.period;
+        if n <= p {
+            return vec![None; n];
+        }
+        let trs = true_ranges(series);
+        let mut vms = Vec::with_capacity(n - 1);
+        for pair in series.windows(2) {
+            vms.push((
+                (pair[1].high() - pair[0].low()).abs(),
+                (pair[1].low() - pair[0].high()).abs(),
+            ));
+        }
+        let mut out = Vec::with_capacity(n);
+        out.resize(p, None);
+        for i in p..n {
+            let tr: f64 = trs[i + 1 - p..=i].iter().sum();
+            let (mut plus, mut minus) = (0.0, 0.0);
+            for &(vp, vm) in &vms[i - p..i] {
+                plus += vp;
+                minus += vm;
+            }
+            out.push(match (finite(plus / tr), finite(minus / tr)) {
+                (Some(plus), Some(minus)) => Some(VortexOutput { plus, minus }),
+                _ => None,
+            });
+        }
+        out
     }
 }
 

@@ -2,7 +2,7 @@
 
 use crate::backtest::config::Ticker;
 use crate::data::Bar;
-use crate::indicator::{Indicator, Source, std_dev, window_history};
+use crate::indicator::{Indicator, Source, rolling_mean_and_std_history, std_dev};
 use crate::indicator::{Series, cached_history};
 
 /// Population standard deviation of the last `period` values.
@@ -69,10 +69,10 @@ impl<I: Indicator<Output = f64>> Indicator for StdDev<I> {
         self.of_window(&self.input.tail(series, self.period)?)
     }
 
-    // One pass over the input's history, instead of one input history per bar.
+    // Rolling O(n) pass for period > 8; exact per-window pass for small periods.
     fn history(&self, series: &Series<'_>) -> Vec<Option<f64>> {
-        window_history(&cached_history(&self.input, series), self.period, |w| {
-            self.of_window(w)
+        rolling_mean_and_std_history(&cached_history(&self.input, series), self.period, |_, sd| {
+            Some(sd)
         })
     }
 }

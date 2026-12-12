@@ -167,23 +167,30 @@ impl Metrics {
         };
 
         // Period returns. A step from a non-positive equity has no return.
+        let need_excess = fixed_risk_free.is_none();
         let mut raw_returns: Vec<f64> = Vec::with_capacity(curve.len().saturating_sub(1));
-        let mut excess_returns: Vec<f64> = Vec::with_capacity(curve.len().saturating_sub(1));
+        let mut excess_returns: Vec<f64> = if need_excess {
+            Vec::with_capacity(curve.len().saturating_sub(1))
+        } else {
+            Vec::new()
+        };
         let mut cash_factor = 1.0_f64;
         for pair in curve.windows(2) {
             let (prev, next) = (pair[0], pair[1]);
             if prev.equity > 0.0 {
                 let r = next.equity / prev.equity - 1.0;
                 raw_returns.push(r);
-                let c = next.cash_return;
-                let ex = r - c;
-                let ex = if c != 0.0 && ex.abs() <= 1e-12 * (1.0 + r.abs()) {
-                    0.0
-                } else {
-                    ex
-                };
-                excess_returns.push(ex);
-                cash_factor *= 1.0 + c;
+                if need_excess {
+                    let c = next.cash_return;
+                    let ex = r - c;
+                    let ex = if c != 0.0 && ex.abs() <= 1e-12 * (1.0 + r.abs()) {
+                        0.0
+                    } else {
+                        ex
+                    };
+                    excess_returns.push(ex);
+                    cash_factor *= 1.0 + c;
+                }
             }
         }
 
@@ -268,24 +275,31 @@ impl Metrics {
             0.0
         };
 
-        // Drawdowns. `peak` is the running maximum as (equity, timestamp).
-        // `drawdown_from` is the peak time of the drawdown in progress.
+        // Drawdowns and exposure in a single allocation-free pass.
         let mut peak: Option<(f64, i64)> = None;
         let mut drawdown_from: Option<i64> = None;
-        // `episode_depth` is the deepest fall of the drawdown in progress;
-        // `episodes` holds (depth, duration) of every drawdown.
         let mut max_drawdown = 0.0_f64;
         let mut max_drawdown_duration = 0_i64;
         let mut episode_depth = 0.0_f64;
-        let mut episodes: Vec<(f64, i64)> = Vec::new();
+        let mut episode_count = 0_usize;
+        let mut episode_depth_sum = 0.0_f64;
+        let mut episode_duration_sum = 0.0_f64;
+        let mut exposure_sum = 0.0_f64;
+        let mut exposure_count = 0_usize;
 
         for point in curve {
+            if point.equity > 0.0 {
+                exposure_sum += point.gross_exposure / point.equity;
+                exposure_count += 1;
+            }
             let (peak_equity, peak_time) = peak.unwrap_or((point.equity, point.timestamp));
             if point.equity >= peak_equity {
                 if let Some(start) = drawdown_from.take() {
                     let duration = point.timestamp.saturating_sub(start);
                     max_drawdown_duration = max_drawdown_duration.max(duration);
-                    episodes.push((episode_depth, duration));
+                    episode_count += 1;
+                    episode_depth_sum += episode_depth;
+                    episode_duration_sum += duration as f64;
                     episode_depth = 0.0;
                 }
                 peak = Some((point.equity, point.timestamp));
@@ -305,17 +319,16 @@ impl Metrics {
         if let (Some(start), Some(last)) = (drawdown_from, curve.last()) {
             let duration = last.timestamp.saturating_sub(start);
             max_drawdown_duration = max_drawdown_duration.max(duration);
-            episodes.push((episode_depth, duration));
+            episode_count += 1;
+            episode_depth_sum += episode_depth;
+            episode_duration_sum += duration as f64;
         }
 
-        let (avg_drawdown, avg_drawdown_duration) = if episodes.is_empty() {
+        let (avg_drawdown, avg_drawdown_duration) = if episode_count == 0 {
             (0.0, 0.0)
         } else {
-            let k = episodes.len() as f64;
-            (
-                episodes.iter().map(|e| e.0).sum::<f64>() / k,
-                episodes.iter().map(|e| e.1 as f64).sum::<f64>() / k,
-            )
+            let k = episode_count as f64;
+            (episode_depth_sum / k, episode_duration_sum / k)
         };
 
         let calmar = if max_drawdown > 0.0 {
@@ -324,78 +337,101 @@ impl Metrics {
             0.0
         };
 
-        let (var_95, cvar_95) = tail_risk(&raw_returns, 0.95);
-        let (var_99, cvar_99) = tail_risk(&raw_returns, 0.99);
+        // O(n) tail risk for 95% and 99% in-place on `raw_returns` (we no longer need it).
+        let ((var_95, cvar_95), (var_99, cvar_99)) = tail_risks_95_99(&mut raw_returns);
 
-        let (exposure_sum, exposure_count) = curve
-            .iter()
-            .filter(|p| p.equity > 0.0)
-            .fold((0.0_f64, 0_usize), |(sum, count), p| {
-                (sum + p.gross_exposure / p.equity, count + 1)
-            });
         let exposure = if exposure_count > 0 {
             exposure_sum / exposure_count as f64
         } else {
             0.0
         };
 
-        let closed: Vec<_> = result
-            .trades
-            .iter()
-            .filter(|t| t.exit_time.is_some())
-            .collect();
-        let trade_count = closed.len();
+        // Single pass over closed trades for all scalar stats, plus exit-order streaks.
+        let mut trade_count = 0_usize;
+        let mut winners = 0_usize;
+        let mut gross_profit = 0.0_f64;
+        let mut gross_loss = 0.0_f64;
+        let mut pnl_sum = 0.0_f64;
+        let mut ret_sum = 0.0_f64;
+        let mut win_ret_sum = 0.0_f64;
+        let mut win_ret_count = 0_usize;
+        let mut loss_ret_sum = 0.0_f64;
+        let mut loss_ret_count = 0_usize;
+        let mut dur_sum = 0.0_f64;
+        let mut dur_count = 0_usize;
+        let mut by_exit: Vec<(i64, f64)> = Vec::with_capacity(result.trades.len());
+        let mut exit_sorted = true;
+        let mut prev_exit = i64::MIN;
+        for t in &result.trades {
+            let Some(exit) = t.exit_time else {
+                continue;
+            };
+            trade_count += 1;
+            if exit < prev_exit {
+                exit_sorted = false;
+            }
+            prev_exit = exit;
+            by_exit.push((exit, t.pnl));
+            pnl_sum += t.pnl;
+            if t.pnl > 0.0 {
+                winners += 1;
+                gross_profit += t.pnl;
+            } else if t.pnl < 0.0 {
+                gross_loss += t.pnl.abs();
+            }
+            let r = t.return_pct();
+            ret_sum += r;
+            if r > 0.0 {
+                win_ret_sum += r;
+                win_ret_count += 1;
+            } else if r < 0.0 {
+                loss_ret_sum += r;
+                loss_ret_count += 1;
+            }
+            if let Some(d) = t.duration() {
+                dur_sum += d as f64;
+                dur_count += 1;
+            }
+        }
         let count = trade_count as f64;
-
-        let winners = closed.iter().filter(|t| t.pnl > 0.0).count();
         let win_rate = if trade_count > 0 {
             winners as f64 / count
         } else {
             0.0
         };
-
-        let gross_profit: f64 = closed.iter().map(|t| t.pnl).filter(|p| *p > 0.0).sum();
-        let gross_loss: f64 = closed
-            .iter()
-            .map(|t| t.pnl)
-            .filter(|p| *p < 0.0)
-            .map(f64::abs)
-            .sum();
         let profit_factor = if gross_loss > 0.0 {
             gross_profit / gross_loss
         } else {
             0.0
         };
-
         let avg_trade_return = if trade_count > 0 {
-            closed.iter().map(|t| t.return_pct()).sum::<f64>() / count
+            ret_sum / count
         } else {
             0.0
         };
-
-        let trade_returns: Vec<f64> = closed.iter().map(|t| t.return_pct()).collect();
-        let mean_of = |xs: &mut dyn Iterator<Item = f64>| {
-            let (sum, k) = xs.fold((0.0, 0_usize), |(s, k), x| (s + x, k + 1));
-            (k > 0).then(|| sum / k as f64)
+        let payoff_ratio = if win_ret_count > 0 && loss_ret_count > 0 {
+            let avg_win = win_ret_sum / win_ret_count as f64;
+            let avg_loss = loss_ret_sum / loss_ret_count as f64;
+            if avg_loss < 0.0 {
+                avg_win / avg_loss.abs()
+            } else {
+                0.0
+            }
+        } else {
+            0.0
         };
-        let avg_win = mean_of(&mut trade_returns.iter().copied().filter(|r| *r > 0.0));
-        let avg_loss = mean_of(&mut trade_returns.iter().copied().filter(|r| *r < 0.0));
-        let payoff_ratio = match (avg_win, avg_loss) {
-            (Some(w), Some(l)) if l < 0.0 => w / l.abs(),
-            _ => 0.0,
-        };
-
         let expectancy = if trade_count > 0 {
-            closed.iter().map(|t| t.pnl).sum::<f64>() / count
+            pnl_sum / count
         } else {
             0.0
         };
-
         let sqn = if trade_count >= 2 {
             let mean = avg_trade_return;
-            let var = trade_returns
+            let var = result
+                .trades
                 .iter()
-                .map(|r| (r - mean).powi(2))
+                .filter(|t| t.exit_time.is_some())
+                .map(|t| (t.return_pct() - mean).powi(2))
                 .sum::<f64>()
                 / (count - 1.0);
             let sd = var.sqrt();
@@ -409,8 +445,9 @@ impl Metrics {
         };
 
         // Streaks in exit order; ties keep the trade order.
-        let mut by_exit: Vec<_> = closed.iter().map(|t| (t.exit_time, t.pnl)).collect();
-        by_exit.sort_by_key(|(exit, _)| *exit);
+        if !exit_sorted {
+            by_exit.sort_by_key(|(exit, _)| *exit);
+        }
         let (mut wins_run, mut losses_run) = (0_usize, 0_usize);
         let (mut max_consecutive_wins, mut max_consecutive_losses) = (0_usize, 0_usize);
         for (_, pnl) in by_exit {
@@ -428,15 +465,10 @@ impl Metrics {
             max_consecutive_losses = max_consecutive_losses.max(losses_run);
         }
 
-        let durations: Vec<f64> = closed
-            .iter()
-            .filter_map(|t| t.duration())
-            .map(|d| d as f64)
-            .collect();
-        let avg_holding = if durations.is_empty() {
+        let avg_holding = if dur_count == 0 {
             0.0
         } else {
-            durations.iter().sum::<f64>() / durations.len() as f64
+            dur_sum / dur_count as f64
         };
 
         Self {
@@ -474,23 +506,29 @@ impl Metrics {
     }
 }
 
-/// Historical value at risk and expected shortfall of `returns` at
-/// `level` (e.g. 0.95): the `ceil((1 - level) n)`-th smallest return (at
-/// least the smallest) and the mean of the returns up to it, both as
-/// positive losses, 0.0 where they are not losses.
-fn tail_risk(returns: &[f64], level: f64) -> (f64, f64) {
+/// Historical value at risk and expected shortfall at 95% and 99% in O(n)
+/// in-place without cloning or full sorting.
+fn tail_risks_95_99(returns: &mut [f64]) -> ((f64, f64), (f64, f64)) {
     if returns.is_empty() {
-        return (0.0, 0.0);
+        return ((0.0, 0.0), (0.0, 0.0));
     }
-    let mut sorted = returns.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let n = sorted.len() as f64;
+    let len = returns.len();
+    let n = len as f64;
     // The tail share is computed in floating point: (1 - 0.95) * 20 is
     // 1.0000000000000009, which must count as one return, not two.
-    let k = (((1.0 - level) * n - 1e-9).ceil() as usize).clamp(1, sorted.len());
-    let var = (-sorted[k - 1]).max(0.0);
-    let cvar = (-(sorted[..k].iter().sum::<f64>() / k as f64)).max(0.0);
-    (var, cvar)
+    let k95 = ((0.05 * n - 1e-9).ceil() as usize).clamp(1, len);
+    let k99 = ((0.01 * n - 1e-9).ceil() as usize).clamp(1, k95);
+
+    let (_, &mut v95, _) = returns.select_nth_unstable_by(k95 - 1, f64::total_cmp);
+    let var_95 = (-v95).max(0.0);
+    let cvar_95 = (-(returns[..k95].iter().sum::<f64>() / k95 as f64)).max(0.0);
+
+    let tail = &mut returns[..k95];
+    let (_, &mut v99, _) = tail.select_nth_unstable_by(k99 - 1, f64::total_cmp);
+    let var_99 = (-v99).max(0.0);
+    let cvar_99 = (-(tail[..k99].iter().sum::<f64>() / k99 as f64)).max(0.0);
+
+    ((var_95, cvar_95), (var_99, cvar_99))
 }
 
 /// Replaces a NaN or infinite value with 0.0.
@@ -960,5 +998,39 @@ mod tests {
         assert!(text.contains("VaR / CVaR 95%"));
         let empty = format!("{}", Metrics::compute(&BacktestResult::default(), 0.0));
         assert!(empty.contains("Sharpe"));
+    }
+
+    #[test]
+    fn tail_risks_95_99_match_sorted_reference_across_sizes() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let u = ((seed >> 11) as f64) / ((1u64 << 53) as f64);
+            (u - 0.5) * 0.12
+        };
+        for len in [1, 2, 5, 19, 20, 40, 100, 333] {
+            let rets: Vec<f64> = (0..len).map(|_| next()).collect();
+            let res = curve_from_returns(&rets);
+            let m = Metrics::compute(&res, 0.0);
+
+            let mut sorted: Vec<f64> = res
+                .equity_curve
+                .windows(2)
+                .map(|w| w[1].equity / w[0].equity - 1.0)
+                .collect();
+            sorted.sort_by(f64::total_cmp);
+            let ref_var_cvar = |alpha: f64| {
+                let k = ((alpha * sorted.len() as f64).ceil() as usize).clamp(1, sorted.len());
+                let var = (-sorted[k - 1]).max(0.0);
+                let cvar = (-(sorted[..k].iter().sum::<f64>() / k as f64)).max(0.0);
+                (var, cvar)
+            };
+            let (v95, c95) = ref_var_cvar(0.05);
+            let (v99, c99) = ref_var_cvar(0.01);
+            assert_close(m.var_95, v95);
+            assert_close(m.cvar_95, c95);
+            assert_close(m.var_99, v99);
+            assert_close(m.cvar_99, c99);
+        }
     }
 }

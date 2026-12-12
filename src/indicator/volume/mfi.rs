@@ -1,7 +1,7 @@
 //! Money flow index.
 
 use crate::data::{Bar, BarData};
-use crate::indicator::{Indicator, Source, finite, last_n};
+use crate::indicator::{Indicator, Series, Source, finite, last_n};
 
 /// Money flow index: a volume-weighted RSI on the typical price, from 0 to 100.
 ///
@@ -68,6 +68,61 @@ impl Indicator for Mfi {
             100.0 - 100.0 / (1.0 + positive / negative)
         };
         finite(mfi)
+    }
+
+    /// Precomputes typical prices and signed flows once (bit-exact with `value`).
+    fn history(&self, series: &Series<'_>) -> Vec<Option<f64>> {
+        let n = series.len();
+        let p = self.period;
+        if n <= p {
+            return vec![None; n];
+        }
+        let mut tps = Vec::with_capacity(n);
+        let mut good_run = Vec::with_capacity(n);
+        let mut run = 0usize;
+        for b in series.iter() {
+            let tp = Source::Typical.read(b);
+            tps.push(tp);
+            if tp.is_finite() {
+                run += 1;
+            } else {
+                run = 0;
+            }
+            good_run.push(run);
+        }
+        let mut flows = Vec::with_capacity(n - 1);
+        for i in 1..n {
+            let tp_prev = tps[i - 1];
+            let tp = tps[i];
+            let flow = tp * series[i].volume() as f64;
+            if tp > tp_prev {
+                flows.push((flow, 0.0));
+            } else if tp < tp_prev {
+                flows.push((0.0, flow));
+            } else {
+                flows.push((0.0, 0.0));
+            }
+        }
+        let mut out = Vec::with_capacity(n);
+        out.resize(p, None);
+        for i in p..n {
+            if good_run[i] <= p {
+                out.push(None);
+                continue;
+            }
+            let (mut pos, mut neg) = (0.0, 0.0);
+            for &(pf, nf) in &flows[i - p..i] {
+                pos += pf;
+                neg += nf;
+            }
+            let mfi = if neg == 0.0 {
+                if pos > 0.0 { 100.0 } else { 50.0 }
+            } else {
+                100.0 - 100.0 / (1.0 + pos / neg)
+            };
+            out.push(finite(mfi));
+        }
+        out
     }
 }
 

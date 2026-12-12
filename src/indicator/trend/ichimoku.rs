@@ -1,7 +1,9 @@
 //! Ichimoku cloud.
 
+use std::collections::VecDeque;
+
 use crate::data::{Bar, BarData};
-use crate::indicator::{Indicator, finite, last_n};
+use crate::indicator::{Indicator, Series, finite, last_n};
 
 /// Ichimoku Kinko Hyo. Each line is the midpoint of the highest high and
 /// the lowest low over its period.
@@ -70,6 +72,51 @@ fn midpoint(series: &[Bar], period: usize) -> Option<f64> {
     finite((high + low) / 2.0)
 }
 
+/// O(n) rolling `(highest high + lowest low) / 2` over `period` bars.
+fn midpoint_history(series: &[Bar], period: usize) -> Vec<Option<f64>> {
+    let n = series.len();
+    if n < period {
+        return vec![None; n];
+    }
+    let mut out = Vec::with_capacity(n);
+    let mut hi_q: VecDeque<(usize, f64)> = VecDeque::with_capacity(period);
+    let mut lo_q: VecDeque<(usize, f64)> = VecDeque::with_capacity(period);
+    let mut good_run = 0usize;
+    for (i, b) in series.iter().enumerate() {
+        let (h, l) = (b.high(), b.low());
+        if h.is_finite() && l.is_finite() {
+            while hi_q.back().is_some_and(|&(_, v)| v <= h) {
+                hi_q.pop_back();
+            }
+            hi_q.push_back((i, h));
+            while lo_q.back().is_some_and(|&(_, v)| v >= l) {
+                lo_q.pop_back();
+            }
+            lo_q.push_back((i, l));
+            good_run += 1;
+        } else {
+            hi_q.clear();
+            lo_q.clear();
+            good_run = 0;
+        }
+        let start = (i + 1).saturating_sub(period);
+        while hi_q.front().is_some_and(|&(j, _)| j < start) {
+            hi_q.pop_front();
+        }
+        while lo_q.front().is_some_and(|&(j, _)| j < start) {
+            lo_q.pop_front();
+        }
+        if good_run >= period {
+            let high = hi_q.front().unwrap().1;
+            let low = lo_q.front().unwrap().1;
+            out.push(finite((high + low) / 2.0));
+        } else {
+            out.push(None);
+        }
+    }
+    out
+}
+
 impl Indicator for Ichimoku {
     type Output = IchimokuOutput;
 
@@ -85,6 +132,36 @@ impl Indicator for Ichimoku {
             span_a: finite((midpoint(past, self.conversion)? + midpoint(past, self.base)?) / 2.0)?,
             span_b: midpoint(past, self.span_b)?,
         })
+    }
+
+    /// O(n) via three rolling midpoint passes (bit-exact with `value`).
+    fn history(&self, series: &Series<'_>) -> Vec<Option<IchimokuOutput>> {
+        let n = series.len();
+        let shift = self.displacement - 1;
+        if n <= shift {
+            return vec![None; n];
+        }
+        let conv = midpoint_history(series, self.conversion);
+        let base = midpoint_history(series, self.base);
+        let span_b_all = midpoint_history(series, self.span_b);
+        let mut out = Vec::with_capacity(n);
+        out.resize(shift, None);
+        for i in shift..n {
+            let p = i - shift;
+            let item = match (conv[i], base[i], conv[p], base[p], span_b_all[p]) {
+                (Some(c), Some(b), Some(pc), Some(pb), Some(sb)) => {
+                    finite((pc + pb) / 2.0).map(|span_a| IchimokuOutput {
+                        conversion: c,
+                        base: b,
+                        span_a,
+                        span_b: sb,
+                    })
+                }
+                _ => None,
+            };
+            out.push(item);
+        }
+        out
     }
 }
 

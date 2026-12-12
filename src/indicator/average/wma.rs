@@ -2,7 +2,7 @@
 
 use crate::backtest::config::Ticker;
 use crate::data::Bar;
-use crate::indicator::{Indicator, Source, finite, window_history};
+use crate::indicator::{Indicator, Source, finite, rolling_wma_history};
 use crate::indicator::{Series, cached_history};
 
 /// Linearly weighted moving average: the last `period` values, weighted
@@ -76,11 +76,9 @@ impl<I: Indicator<Output = f64>> Indicator for Wma<I> {
         self.of_window(&self.input.tail(series, self.period)?)
     }
 
-    // One pass over the input's history, instead of one input history per bar.
+    // Rolling O(n) pass for period > 8; exact per-window pass for small periods.
     fn history(&self, series: &Series<'_>) -> Vec<Option<f64>> {
-        window_history(&cached_history(&self.input, series), self.period, |w| {
-            self.of_window(w)
-        })
+        rolling_wma_history(&cached_history(&self.input, series), self.period)
     }
 }
 

@@ -2,7 +2,9 @@
 
 use crate::backtest::config::Ticker;
 use crate::data::Bar;
-use crate::indicator::{Bands, Indicator, Source, finite, mean, std_dev_around, window_history};
+use crate::indicator::{
+    Bands, Indicator, Source, finite, mean_and_std, rolling_mean_and_std_history,
+};
 use crate::indicator::{Series, cached_history};
 
 /// Bollinger Bands: mean of the last `period` values, plus and minus `k`
@@ -57,9 +59,10 @@ impl Default for Bollinger {
 
 impl<I: Indicator<Output = f64>> Bollinger<I> {
     /// Result for one full window of input values, oldest first.
+    #[inline]
     fn of_window(&self, window: &[f64]) -> Option<Bands> {
-        let middle = mean(window)?;
-        let width = self.k * std_dev_around(window, middle)?;
+        let (middle, sd) = mean_and_std(window)?;
+        let width = self.k * sd;
         Some(Bands {
             upper: finite(middle + width)?,
             middle,
@@ -87,10 +90,16 @@ impl<I: Indicator<Output = f64>> Indicator for Bollinger<I> {
         self.of_window(&self.input.tail(series, self.period)?)
     }
 
-    // One pass over the input's history, instead of one input history per bar.
+    // Rolling O(n) pass for period > 8; exact per-window pass for small periods.
     fn history(&self, series: &Series<'_>) -> Vec<Option<Bands>> {
-        window_history(&cached_history(&self.input, series), self.period, |w| {
-            self.of_window(w)
+        let k = self.k;
+        rolling_mean_and_std_history(&cached_history(&self.input, series), self.period, |middle, sd| {
+            let width = k * sd;
+            Some(Bands {
+                upper: finite(middle + width)?,
+                middle,
+                lower: finite(middle - width)?,
+            })
         })
     }
 }

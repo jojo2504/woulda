@@ -4,7 +4,7 @@
 //! each day.
 
 use crate::data::{Bar, BarData};
-use crate::indicator::{Indicator, Source, finite, last_n};
+use crate::indicator::{Indicator, Series, Source, finite, last_n};
 
 /// Rolling VWAP: `sum(typical price * volume) / sum(volume)` over the last
 /// `period` bars, where typical price is `(high + low + close) / 3`.
@@ -57,6 +57,35 @@ impl Indicator for Vwap {
             return None;
         }
         finite(price_volume / volume)
+    }
+
+    /// Precomputes `(tp * vol, vol)` once (bit-exact with `value`).
+    fn history(&self, series: &Series<'_>) -> Vec<Option<f64>> {
+        let n = series.len();
+        let p = self.period;
+        if n < p {
+            return vec![None; n];
+        }
+        let mut pv = Vec::with_capacity(n);
+        let mut vol = Vec::with_capacity(n);
+        for b in series.iter() {
+            let v = b.volume() as f64;
+            pv.push(Source::Typical.read(b) * v);
+            vol.push(v);
+        }
+        let mut out = Vec::with_capacity(n);
+        out.resize(p - 1, None);
+        for i in (p - 1)..n {
+            let s = i + 1 - p;
+            let price_volume: f64 = pv[s..=i].iter().sum();
+            let volume: f64 = vol[s..=i].iter().sum();
+            if volume == 0.0 {
+                out.push(None);
+            } else {
+                out.push(finite(price_volume / volume));
+            }
+        }
+        out
     }
 }
 

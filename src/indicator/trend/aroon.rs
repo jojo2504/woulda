@@ -1,7 +1,9 @@
 //! Aroon.
 
+use std::collections::VecDeque;
+
 use crate::data::{Bar, BarData};
-use crate::indicator::{Indicator, finite, last_n};
+use crate::indicator::{Indicator, Series, finite, last_n};
 
 /// Aroon: how recently the highest high and the lowest low of the last
 /// `period + 1` bars happened, from 100 (this bar) to 0 (`period` bars ago).
@@ -73,6 +75,62 @@ impl Indicator for Aroon {
             down,
             oscillator: up - down,
         })
+    }
+
+    /// O(n) single pass via monotonic deques (ties keep the most recent bar,
+    /// bit-exact with `value`).
+    fn history(&self, series: &Series<'_>) -> Vec<Option<AroonOutput>> {
+        let len = series.len();
+        let win = self.period + 1;
+        if len < win {
+            return vec![None; len];
+        }
+        let n = self.period as f64;
+        let mut out = Vec::with_capacity(len);
+        let mut hi_q: VecDeque<(usize, f64)> = VecDeque::with_capacity(win);
+        let mut lo_q: VecDeque<(usize, f64)> = VecDeque::with_capacity(win);
+        let mut good_run = 0usize;
+        for (i, b) in series.iter().enumerate() {
+            let (h, l) = (b.high(), b.low());
+            if h.is_finite() && l.is_finite() {
+                // `<=` and `>=` evict equal older values so the front keeps
+                // the most recent tie, matching `value`.
+                while hi_q.back().is_some_and(|&(_, v)| v <= h) {
+                    hi_q.pop_back();
+                }
+                hi_q.push_back((i, h));
+                while lo_q.back().is_some_and(|&(_, v)| v >= l) {
+                    lo_q.pop_back();
+                }
+                lo_q.push_back((i, l));
+                good_run += 1;
+            } else {
+                hi_q.clear();
+                lo_q.clear();
+                good_run = 0;
+            }
+            let start = (i + 1).saturating_sub(win);
+            while hi_q.front().is_some_and(|&(j, _)| j < start) {
+                hi_q.pop_front();
+            }
+            while lo_q.front().is_some_and(|&(j, _)| j < start) {
+                lo_q.pop_front();
+            }
+            if good_run >= win {
+                let high_pos = hi_q.front().unwrap().0 - start;
+                let low_pos = lo_q.front().unwrap().0 - start;
+                let up = 100.0 * high_pos as f64 / n;
+                let down = 100.0 * low_pos as f64 / n;
+                out.push(Some(AroonOutput {
+                    up,
+                    down,
+                    oscillator: up - down,
+                }));
+            } else {
+                out.push(None);
+            }
+        }
+        out
     }
 }
 

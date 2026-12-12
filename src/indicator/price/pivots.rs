@@ -1,7 +1,9 @@
 //! Classic floor pivot points.
 
+use std::collections::VecDeque;
+
 use crate::data::{Bar, BarData};
-use crate::indicator::{Indicator, finite, last_n};
+use crate::indicator::{Indicator, Series, finite, last_n};
 
 /// Classic floor pivot points from the high, low and close of the last
 /// `period` bars: the levels for the bars that follow. With daily bars,
@@ -81,6 +83,63 @@ impl Indicator for PivotPoints {
             s2: p - (h - l),
             s3: l - 2.0 * (h - p),
         })
+    }
+
+    /// O(n) single pass via monotonic deques (bit-exact with `value`).
+    fn history(&self, series: &Series<'_>) -> Vec<Option<PivotLevels>> {
+        let n = series.len();
+        let period = self.period;
+        if n < period {
+            return vec![None; n];
+        }
+        let mut out = Vec::with_capacity(n);
+        let mut hi_q: VecDeque<(usize, f64)> = VecDeque::with_capacity(period);
+        let mut lo_q: VecDeque<(usize, f64)> = VecDeque::with_capacity(period);
+        let mut good_run = 0usize;
+        for (i, b) in series.iter().enumerate() {
+            let (h, l) = (b.high(), b.low());
+            if h.is_finite() && l.is_finite() {
+                while hi_q.back().is_some_and(|&(_, v)| v <= h) {
+                    hi_q.pop_back();
+                }
+                hi_q.push_back((i, h));
+                while lo_q.back().is_some_and(|&(_, v)| v >= l) {
+                    lo_q.pop_back();
+                }
+                lo_q.push_back((i, l));
+                good_run += 1;
+            } else {
+                hi_q.clear();
+                lo_q.clear();
+                good_run = 0;
+            }
+            let start = (i + 1).saturating_sub(period);
+            while hi_q.front().is_some_and(|&(j, _)| j < start) {
+                hi_q.pop_front();
+            }
+            while lo_q.front().is_some_and(|&(j, _)| j < start) {
+                lo_q.pop_front();
+            }
+            if good_run >= period
+                && let Some(c) = finite(b.close())
+            {
+                let h = hi_q.front().unwrap().1;
+                let l = lo_q.front().unwrap().1;
+                let p = (h + l + c) / 3.0;
+                out.push(Some(PivotLevels {
+                    pivot: p,
+                    r1: 2.0 * p - l,
+                    r2: p + (h - l),
+                    r3: h + 2.0 * (p - l),
+                    s1: 2.0 * p - h,
+                    s2: p - (h - l),
+                    s3: l - 2.0 * (h - p),
+                }));
+            } else {
+                out.push(None);
+            }
+        }
+        out
     }
 }
 

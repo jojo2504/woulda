@@ -2,7 +2,7 @@
 
 use crate::backtest::config::Ticker;
 use crate::data::Bar;
-use crate::indicator::{Indicator, Source, finite, tail_of, weighted_mean, window_history};
+use crate::indicator::{Indicator, Source, finite, rolling_wma_history, tail_of};
 use crate::indicator::{Series, cached_history};
 
 /// Hull moving average: a WMA of `2 * WMA(period / 2) - WMA(period)`
@@ -69,15 +69,15 @@ impl<I: Indicator<Output = f64>> Indicator for Hma<I> {
 
     fn history(&self, series: &Series<'_>) -> Vec<Option<f64>> {
         let input = cached_history(&self.input, series);
-        let half = window_history(&input, self.period / 2, weighted_mean);
-        let full = window_history(&input, self.period, weighted_mean);
+        let half = rolling_wma_history(&input, self.period / 2);
+        let full = rolling_wma_history(&input, self.period);
         let raw: Vec<Option<f64>> = half
             .iter()
             .zip(&full)
             .map(|(h, f)| finite(2.0 * (*h)? - (*f)?))
             .collect();
         let root = (self.period as f64).sqrt().floor() as usize;
-        window_history(&raw, root, weighted_mean)
+        rolling_wma_history(&raw, root)
     }
 }
 

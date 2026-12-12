@@ -13,23 +13,36 @@ pub(crate) struct Legs {
     pub stop_loss: Option<OrderKind>,
 }
 
+/// Sentinel for no bracket legs in [`Pending::legs_idx`].
+pub(crate) const NO_LEGS: u32 = u32::MAX;
+
+/// Sentinel for no OCO sibling group in [`Pending::oco_raw`].
+const NO_OCO: u64 = u64::MAX;
+
+/// Sentinel for unset `first_day` in [`Pending`].
+const NO_DAY: i64 = i64::MIN;
+
 /// An order waiting in the book.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Compact sentinel-encoded layout (~120 bytes vs 192 bytes) keeps the order
+/// book dense in L1/L2 cache while staying `Copy`.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Pending {
     pub id: OrderId,
     pub order: Order,
-    /// Bracket exits to place when this order fills.
-    pub legs: Option<Legs>,
-    /// Bracket group: when one order of a group fills, the others are cancelled.
-    pub oco: Option<OrderId>,
-    /// UTC day of the first chance to fill, for `Day` orders.
-    first_day: Option<i64>,
-    /// Limit price of a triggered stop-limit.
-    triggered: Option<f64>,
+    /// Bracket group: when one order of a group fills, the others are cancelled
+    /// (`NO_OCO` when none).
+    oco_raw: u64,
+    /// UTC day of the first chance to fill, for `Day` orders (`NO_DAY` when unset).
+    first_day: i64,
+    /// Limit price of a triggered stop-limit (`NaN` when not triggered).
+    triggered: f64,
     /// Best price since submission, for trailing orders.
     best: f64,
     /// Quantity filled so far.
     pub filled: f64,
+    /// Index into `Run::legs_pool` for bracket exits (`NO_LEGS` when none).
+    pub legs_idx: u32,
     /// Sent by a margin call: the liquidation penalty applies.
     pub liquidation: bool,
 }
@@ -53,33 +66,48 @@ pub(crate) enum Attempt {
 
 impl Pending {
     /// `reference` is the price trailing orders start from.
+    #[inline]
     pub fn new(
         id: OrderId,
         order: Order,
         reference: f64,
-        legs: Option<Legs>,
+        legs_idx: u32,
         oco: Option<OrderId>,
     ) -> Self {
         Self {
             id,
             order,
-            legs,
-            oco,
-            first_day: None,
-            triggered: None,
+            oco_raw: oco.unwrap_or(NO_OCO),
+            first_day: NO_DAY,
+            triggered: f64::NAN,
             best: reference,
             filled: 0.0,
+            legs_idx,
             liquidation: false,
         }
     }
 
+    /// Bracket OCO group id, if this order belongs to one.
+    #[inline]
+    pub fn oco(&self) -> Option<OrderId> {
+        (self.oco_raw != NO_OCO).then_some(self.oco_raw)
+    }
+
+    /// Whether bracket exits are attached to this entry.
+    #[inline]
+    pub fn has_legs(&self) -> bool {
+        self.legs_idx != NO_LEGS
+    }
+
     /// Quantity still to fill.
+    #[inline]
     pub fn remaining(&self) -> f64 {
         self.order.quantity - self.filled
     }
 
     /// Records a fill of `quantity`. A stop that filled partly has
     /// triggered: its remainder becomes a market order.
+    #[inline]
     pub fn record_fill(&mut self, quantity: f64) {
         self.filled += quantity;
         if matches!(
@@ -107,11 +135,11 @@ impl Pending {
             return false;
         }
         if change.kind.is_some() {
-            self.triggered = None;
+            self.triggered = f64::NAN;
             self.best = reference;
         }
         if change.time_in_force.is_some() {
-            self.first_day = None;
+            self.first_day = NO_DAY;
         }
         self.order = order;
         true
@@ -124,7 +152,9 @@ impl Pending {
         o.quantity *= ratio;
         self.filled *= ratio;
         self.best /= ratio;
-        self.triggered = self.triggered.map(|p| p / ratio);
+        if !self.triggered.is_nan() {
+            self.triggered /= ratio;
+        }
         let trail = |t: Trail| match t {
             Trail::Amount(a) => Trail::Amount(a / ratio),
             percent => percent,
@@ -155,6 +185,7 @@ impl Pending {
     }
 
     /// Public view of this order.
+    #[inline]
     pub fn view(&self) -> OpenOrder {
         OpenOrder {
             id: self.id,
@@ -164,27 +195,31 @@ impl Pending {
     }
 
     /// Tries to fill on `bar`, a bar after the one it was submitted on.
-    /// `slot_t` is the bar's slot timestamp (for `GTD`), `day` is the bar's
-    /// local trading date (for `Day` orders), `penetration` is the required
-    /// intrabar limit trade-through fraction, `expire_immediate` controls
-    /// whether `IOC`/`FOK` expire on miss (set `false` on non-final intrabar
-    /// sub-bars), and `slip_price` applies slippage to a raw price (for
-    /// triggered stop-limits).
+    /// `slot_t` is the bar's slot timestamp (for `GTD`), `day` computes the
+    /// bar's local trading date lazily (only for `Day` orders), `penetration`
+    /// is the required intrabar limit trade-through fraction,
+    /// `expire_immediate` controls whether `IOC`/`FOK` expire on miss (set
+    /// `false` on non-final intrabar sub-bars), and `slip_price` applies
+    /// slippage to a raw price (for triggered stop-limits).
+    #[inline]
     pub fn attempt(
         &mut self,
         bar: &Bar,
         slot_t: i64,
-        day: i64,
+        day: impl FnOnce() -> i64,
         penetration: f64,
         expire_immediate: bool,
         slip_price: impl Fn(f64) -> f64,
     ) -> Attempt {
         match self.order.time_in_force {
-            TimeInForce::Day => match self.first_day {
-                None => self.first_day = Some(day),
-                Some(first) if first != day => return Attempt::Expire,
-                Some(_) => {}
-            },
+            TimeInForce::Day => {
+                let day = day();
+                if self.first_day == NO_DAY {
+                    self.first_day = day;
+                } else if self.first_day != day {
+                    return Attempt::Expire;
+                }
+            }
             TimeInForce::GTD(until) if slot_t >= until => return Attempt::Expire,
             _ => {}
         }
@@ -204,6 +239,7 @@ impl Pending {
     /// Fill price on `bar`, whether slippage applies, and whether the fill
     /// occurred at the bar's open. Updates trigger and trailing state when
     /// the order does not fill.
+    #[inline]
     fn price_on(
         &mut self,
         bar: &Bar,
@@ -212,8 +248,8 @@ impl Pending {
     ) -> Option<(f64, bool, bool)> {
         let buy = self.order.side == Side::Buy;
         let (open, high, low) = (bar.open(), bar.high(), bar.low());
-        if let Some(limit_price) = self.triggered {
-            return limit(buy, limit_price, open, high, low, penetration);
+        if !self.triggered.is_nan() {
+            return limit(buy, self.triggered, open, high, low, penetration);
         }
         match self.order.kind {
             OrderKind::Market => Some((open, true, true)),
@@ -243,7 +279,7 @@ impl Pending {
                     trigger - limit_offset
                 };
                 let fill = self.stop_limit(buy, trigger, price, bar, slip_price);
-                if fill.is_none() && self.triggered.is_none() {
+                if fill.is_none() && self.triggered.is_nan() {
                     self.follow(buy, high, low);
                 }
                 fill
@@ -272,7 +308,7 @@ impl Pending {
         if acceptable {
             Some((slipped, false, at_open))
         } else {
-            self.triggered = Some(price);
+            self.triggered = price;
             None
         }
     }
@@ -357,7 +393,7 @@ mod tests {
 
     fn pending(side: Side, kind: OrderKind, tif: TimeInForce, reference: f64) -> Pending {
         let order = Order::new(TickerId(0), side, kind, 1.0).with_time_in_force(tif);
-        Pending::new(0, order, reference, None, None)
+        Pending::new(0, order, reference, NO_LEGS, None)
     }
 
     fn fill(price: f64, slip: bool, at_open: bool) -> Attempt {
@@ -369,7 +405,7 @@ mod tests {
     }
 
     fn try_bar(p: &mut Pending, bar: &Bar, day: i64) -> Attempt {
-        p.attempt(bar, bar.timestamp(), day, 0.0, true, |x| x)
+        p.attempt(bar, bar.timestamp(), || day, 0.0, true, |x| x)
     }
 
     #[test]
