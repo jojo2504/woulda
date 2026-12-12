@@ -15,6 +15,8 @@
 //! is a weekday (since 1996); the day after Thanksgiving; December 24 when
 //! it is a trading day.
 
+use std::sync::OnceLock;
+
 use time::{Date, Duration, Month, Time, Weekday};
 
 /// One-off full-day closures since 1990: national days of mourning,
@@ -70,7 +72,44 @@ pub fn is_holiday(date: Date) -> bool {
 
 /// Whether the NYSE trades on `date`: a weekday that is not a holiday.
 pub fn is_trading_day(date: Date) -> bool {
-    !is_weekend(date) && !is_holiday(date)
+    (trading_days(date.year(), date.month()) >> (date.day() - 1)) & 1 != 0
+}
+
+/// First year of the trading-day cache, and how many years it covers.
+const CACHE_FROM: i32 = 1900;
+const CACHE_YEARS: usize = 301;
+
+/// Trading days of each month of a year, filled on first use.
+static TRADING_DAYS: [OnceLock<[u32; 12]>; CACHE_YEARS] = [const { OnceLock::new() }; CACHE_YEARS];
+
+/// NYSE trading days of `month` of `year` as bits, bit `d - 1` for day `d`.
+/// Cached per year from 1900 to 2200: every later question about a day is
+/// a bit test instead of the holiday rules.
+pub fn trading_days(year: i32, month: Month) -> u32 {
+    let m = usize::from(u8::from(month) - 1);
+    match usize::try_from(year - CACHE_FROM)
+        .ok()
+        .and_then(|i| TRADING_DAYS.get(i))
+    {
+        Some(cell) => cell.get_or_init(|| {
+            std::array::from_fn(|i| trading_days_uncached(year, Month::January.nth_next(i as u8)))
+        })[m],
+        None => trading_days_uncached(year, month),
+    }
+}
+
+/// [`trading_days`] from the rules.
+fn trading_days_uncached(year: i32, month: Month) -> u32 {
+    let mut bits = 0;
+    for day in 1..=time::util::days_in_month(month, year) {
+        if let Ok(date) = Date::from_calendar_date(year, month, day)
+            && !is_weekend(date)
+            && !is_holiday(date)
+        {
+            bits |= 1 << (day - 1);
+        }
+    }
+    bits
 }
 
 /// The early close time on `date`, if the NYSE closes early that day

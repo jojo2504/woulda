@@ -43,7 +43,7 @@ use yahoo_finance_api::{YahooConnector, YahooError};
 
 pub use crate::backtest::ctx::{Ctx, View};
 
-use crate::backtest::config::{Config, DataPolicy, EntryTiebreak, Rate, TickerId, Warmup};
+use crate::backtest::config::{Config, DataPolicy, EntryTiebreak, Rate, Ticker, TickerId, Warmup};
 use crate::backtest::ctx::{Action, SlotView};
 use crate::backtest::errors::SetupError;
 use crate::backtest::fill::{Attempt, Legs, NO_LEGS, Pending};
@@ -90,8 +90,37 @@ struct Prepared {
     /// Same slot-major layout for opens (`slot_opens[slot * n + k]`), so
     /// market fills read 8 bytes from L1 instead of a 64-byte `Bar`.
     slot_opens: Vec<f64>,
+    /// When the tickers do not share one timeline: which tickers have a bar
+    /// on each slot, one bit per ticker (`slot_bits[slot * words + k / 64]`,
+    /// `words = n.div_ceil(64)`), so moving the cursors reads one small row
+    /// instead of one 64-byte `Bar` per ticker. Empty when aligned.
+    slot_bits: Vec<u64>,
+    /// Every corporate action as `(timestamp, ticker)`, sorted by timestamp
+    /// then ticker; a ticker's own actions keep their order. Lets each slot
+    /// find its due actions without visiting every ticker.
+    action_order: Vec<(i64, u32)>,
     /// Finer bars of each ticker (empty without intrabar data).
     intrabar: Vec<SubBars>,
+}
+
+/// [`Prepared::slot_bits`] of `data` on `timeline` (every bar's timestamp
+/// is on it, each ticker's strictly increasing).
+fn slot_bits(data: &[Vec<Bar>], timeline: &[i64]) -> Vec<u64> {
+    let words = data.len().div_ceil(64);
+    let mut bits = vec![0u64; timeline.len() * words];
+    for (k, bars) in data.iter().enumerate() {
+        let (w, bit) = (k >> 6, 1u64 << (k & 63));
+        let mut s = bars
+            .first()
+            .map_or(0, |b| timeline.partition_point(|&t| t < b.timestamp()));
+        for b in bars {
+            while timeline[s] < b.timestamp() {
+                s += 1;
+            }
+            bits[s * words + w] |= bit;
+        }
+    }
+    bits
 }
 
 /// Runs a rule over market data.
@@ -616,6 +645,8 @@ impl Inputs {
             timeline: Vec::new(),
             slot_closes: Vec::new(),
             slot_opens: Vec::new(),
+            slot_bits: Vec::new(),
+            action_order: Vec::new(),
             intrabar: Vec::new(),
         };
         for result in checked {
@@ -690,6 +721,17 @@ impl Inputs {
             prepared.slot_closes = slot_closes;
             prepared.slot_opens = slot_opens;
         }
+        if !prepared.data.iter().all(|b| b.len() == t_len) {
+            prepared.slot_bits = slot_bits(&prepared.data, &prepared.timeline);
+        }
+        prepared.action_order = prepared
+            .actions
+            .iter()
+            .enumerate()
+            .flat_map(|(k, a)| a.iter().map(move |a| (a.timestamp, k as u32)))
+            .collect();
+        // Stable: equal keys keep each ticker's own order.
+        prepared.action_order.sort_by_key(|&(t, k)| (t, k));
         prepared.intrabar = (0..n).map(|k| self.sub_bars(k)).collect();
         Ok(prepared)
     }
@@ -822,7 +864,12 @@ fn simulate<Q: Payable>(
         data,
         slot_closes: &prepared.slot_closes,
         slot_opens: &prepared.slot_opens,
+        slot_bits: &prepared.slot_bits,
+        rate_index: std::cell::Cell::new(None),
         actions: &prepared.actions,
+        action_order: &prepared.action_order,
+        action_next: 0,
+        action_due: Vec::new(),
         action_cursors: vec![0; n],
         delisted: vec![false; n],
         any_delisted: false,
@@ -930,6 +977,7 @@ fn simulate<Q: Payable>(
             aligned_cursor,
             portfolio: &run.portfolio,
             pending: &run.book,
+            totals: Default::default(),
         };
         let mut ctx = Ctx::new(
             View::new(&slot_view, TickerId(0), &[], false),
@@ -1152,7 +1200,16 @@ struct Run<'a> {
     data: &'a [Vec<Bar>],
     slot_closes: &'a [f64],
     slot_opens: &'a [f64],
+    /// [`Prepared::slot_bits`].
+    slot_bits: &'a [u64],
+    /// Last rate ticker resolved by `resolve_rate`, with its index.
+    rate_index: std::cell::Cell<Option<(Ticker, Option<usize>)>>,
     actions: &'a [Vec<CorporateAction>],
+    /// [`Prepared::action_order`] and the index of the first not applied.
+    action_order: &'a [(i64, u32)],
+    action_next: usize,
+    /// Tickers of the actions due on a slot (scratch).
+    action_due: Vec<u32>,
     /// Next corporate action of each ticker.
     action_cursors: Vec<usize>,
     /// Tickers whose later bars are ignored.
@@ -1219,6 +1276,58 @@ struct Scratch {
     /// Scratch index lists for 2-class causal ordering in `fill_market_fast`.
     class0: Vec<u32>,
     class1: Vec<u32>,
+    /// `apply` / `cap_entries` buffers, reused across slots.
+    entries: Vec<usize>,
+    priority: Vec<(usize, f64)>,
+    ranked: Vec<(Option<f64>, u64, usize)>,
+    gone: Vec<Pending>,
+    entry_orders: Vec<Pending>,
+    /// Ticker sets for `apply` / `cap_entries`: O(1) membership instead
+    /// of scans of the entry, priority and left-out lists.
+    entry_set: Marks,
+    in_book: Marks,
+    seen: Marks,
+    picked: Marks,
+    has_priority: Marks,
+    /// Last priority per ticker (valid where `has_priority`).
+    priority_of: Vec<f64>,
+    /// Rank of each kept entry (valid where `picked`).
+    rank_of: Vec<usize>,
+}
+
+/// A set of ticker indices, emptied in O(1): a ticker is in it when its
+/// stamp equals the current generation.
+#[derive(Default)]
+struct Marks {
+    stamp: Vec<u32>,
+    generation: u32,
+}
+
+impl Marks {
+    /// Empties the set, for tickers `0..n`.
+    fn reset(&mut self, n: usize) {
+        if self.stamp.len() < n {
+            self.stamp.resize(n, 0);
+        }
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.stamp.fill(0);
+            self.generation = 1;
+        }
+    }
+
+    /// Adds `k`; whether it was not in the set.
+    #[inline]
+    fn insert(&mut self, k: usize) -> bool {
+        let fresh = self.stamp[k] != self.generation;
+        self.stamp[k] = self.generation;
+        fresh
+    }
+
+    #[inline]
+    fn contains(&self, k: usize) -> bool {
+        self.generation != 0 && self.stamp.get(k) == Some(&self.generation)
+    }
 }
 
 /// Bracket exits to place.
@@ -1272,6 +1381,32 @@ impl Run<'_> {
                 let active = !self.delisted[k];
                 self.active[k] = active;
                 self.cursors[k] += usize::from(active);
+            }
+            return;
+        }
+        let n = self.data.len();
+        let words = n.div_ceil(64);
+        if !self.slot_bits.is_empty() {
+            // A ticker has a bar on this slot exactly when its next bar is at
+            // `t` (bars strictly increasing, all on the timeline): same as
+            // the scan below, from one row of bits.
+            let row = &self.slot_bits[self.slot_idx * words..(self.slot_idx + 1) * words];
+            // 64 tickers per word, branch-free and without bounds checks.
+            let groups = self.active[..n]
+                .chunks_mut(64)
+                .zip(self.cursors[..n].chunks_mut(64))
+                .zip(self.delisted[..n].chunks(64));
+            for (((active, cursors), delisted), &bits) in groups.zip(row) {
+                for (j, ((a, c), &d)) in active
+                    .iter_mut()
+                    .zip(cursors.iter_mut())
+                    .zip(delisted)
+                    .enumerate()
+                {
+                    let on = ((bits >> j) & 1 != 0) & !d;
+                    *a = on;
+                    *c += usize::from(on);
+                }
             }
             return;
         }
@@ -1335,7 +1470,25 @@ impl Run<'_> {
         if self.no_actions {
             return;
         }
-        for k in 0..self.actions.len() {
+        // The due actions, from the merged order: O(due) instead of a visit
+        // to every ticker. Applied ticker by ticker, each ticker's in time
+        // order, exactly like a scan of every ticker would.
+        let due = self.action_order[self.action_next..].partition_point(|&(at, _)| at <= t);
+        if due == 0 {
+            return;
+        }
+        let mut tickers = std::mem::take(&mut self.action_due);
+        tickers.clear();
+        tickers.extend(
+            self.action_order[self.action_next..self.action_next + due]
+                .iter()
+                .map(|&(_, k)| k),
+        );
+        self.action_next += due;
+        tickers.sort_unstable();
+        tickers.dedup();
+        for &k in &tickers {
+            let k = k as usize;
             while let Some(action) = self.actions[k].get(self.action_cursors[k]).copied() {
                 if action.timestamp > t {
                     break;
@@ -1347,6 +1500,7 @@ impl Run<'_> {
                 self.corporate_action(k, action.kind, t);
             }
         }
+        self.action_due = tickers;
     }
 
     fn corporate_action(&mut self, k: usize, kind: CorporateActionKind, t: i64) {
@@ -1795,16 +1949,22 @@ impl Run<'_> {
         if self.pending_counts[k] == 0 {
             return;
         }
-        let (gone, kept): (Vec<Pending>, Vec<Pending>) = std::mem::take(&mut self.book)
-            .into_iter()
-            .partition(|p| p.order.ticker.0 == k);
-        self.book = kept;
+        let mut gone = std::mem::take(&mut self.scratch.gone);
+        gone.clear();
+        self.book.retain(|p| {
+            let out = p.order.ticker.0 == k;
+            if out {
+                gone.push(*p);
+            }
+            !out
+        });
         self.pending_counts[k] = 0;
-        for p in gone {
+        for p in &gone {
             self.result
                 .unfilled
-                .push(unfilled(&p, t, UnfilledReason::MarginCall));
+                .push(unfilled(p, t, UnfilledReason::MarginCall));
         }
+        self.scratch.gone = gone;
     }
 
     /// Books a market order closing `quantity` of ticker `k` on its next
@@ -1930,11 +2090,17 @@ impl Run<'_> {
                 spread,
                 floor,
             } => {
-                let close = self
-                    .config
-                    .ticker
-                    .iter()
-                    .position(|&t| t == ticker)
+                // The rate's ticker index, found once per run instead of by a
+                // name search over every ticker on every slot.
+                let k = match self.rate_index.get() {
+                    Some((t, k)) if t == ticker => k,
+                    _ => {
+                        let k = self.config.ticker.iter().position(|&t| t == ticker);
+                        self.rate_index.set(Some((ticker, k)));
+                        k
+                    }
+                };
+                let close = k
                     .and_then(|k| {
                         let cur = if self.aligned && !self.any_delisted {
                             self.slot_idx + 1
@@ -2282,43 +2448,68 @@ impl Run<'_> {
     /// Kept new entries are placed in the book in their ranked order so cash-
     /// constrained fills also respect priority rather than alphabetical ticker
     /// order. Left-out entries leave the book as [`UnfilledReason::MaxPositions`].
-    fn cap_entries(&mut self, t: i64, mut entries: Vec<usize>, priority: &[(usize, f64)]) {
+    fn cap_entries(&mut self, t: i64, entries: &mut Vec<usize>, priority: &[(usize, f64)]) {
+        let n = self.data.len();
         // An entry whose orders were all cancelled or invalid takes no place.
-        entries.retain(|&k| self.book.iter().any(|p| p.order.ticker.0 == k));
+        self.scratch.in_book.reset(n);
+        for p in &self.book {
+            self.scratch.in_book.insert(p.order.ticker.0);
+        }
+        entries.retain(|&k| self.scratch.in_book.contains(k));
         if entries.is_empty() {
             return;
         }
-        let free = self.config.max_positions.map(|max| {
-            let mut waiting: Vec<usize> = self
-                .book
-                .iter()
-                .map(|p| p.order.ticker.0)
-                .filter(|&j| !self.held(j) && !entries.contains(&j))
-                .collect();
-            waiting.sort_unstable();
-            waiting.dedup();
-            max.saturating_sub(self.portfolio.open_positions() + waiting.len())
-        });
+        let free = match self.config.max_positions {
+            None => None,
+            Some(max) => {
+                // Distinct tickers waiting in the book from earlier slots.
+                self.scratch.entry_set.reset(n);
+                for &k in entries.iter() {
+                    self.scratch.entry_set.insert(k);
+                }
+                self.scratch.seen.reset(n);
+                let mut waiting = 0usize;
+                for p in &self.book {
+                    let j = p.order.ticker.0;
+                    if self.scratch.seen.insert(j)
+                        && !self.held(j)
+                        && !self.scratch.entry_set.contains(j)
+                    {
+                        waiting += 1;
+                    }
+                }
+                Some(max.saturating_sub(self.portfolio.open_positions() + waiting))
+            }
+        };
         if entries.len() == 1 && free.is_none_or(|f| f >= 1) {
             return;
         }
         // Last call wins; NaN counts as no priority.
-        let score = |k: usize| {
-            priority
-                .iter()
-                .rev()
-                .find(|&&(j, _)| j == k)
-                .map(|&(_, p)| p)
-                .filter(|p| !p.is_nan())
-        };
-        let tiebreak = |k: usize| match self.config.entry_tiebreak {
-            EntryTiebreak::Seeded(seed) => tiebreak_hash(seed, t, self.config.ticker[k]),
-            EntryTiebreak::TickerOrder => k as u64,
-        };
-        let mut ranked: Vec<(Option<f64>, u64, usize)> = entries
-            .iter()
-            .map(|&k| (score(k), tiebreak(k), k))
-            .collect();
+        self.scratch.has_priority.reset(n);
+        if self.scratch.priority_of.len() < n {
+            self.scratch.priority_of.resize(n, f64::NAN);
+        }
+        for &(k, p) in priority {
+            self.scratch.has_priority.insert(k);
+            self.scratch.priority_of[k] = p;
+        }
+        let mut ranked = std::mem::take(&mut self.scratch.ranked);
+        ranked.clear();
+        {
+            let scratch = &self.scratch;
+            let score = |k: usize| {
+                scratch
+                    .has_priority
+                    .contains(k)
+                    .then(|| scratch.priority_of[k])
+                    .filter(|p| !p.is_nan())
+            };
+            let tiebreak = |k: usize| match self.config.entry_tiebreak {
+                EntryTiebreak::Seeded(seed) => tiebreak_hash(seed, t, self.config.ticker[k]),
+                EntryTiebreak::TickerOrder => k as u64,
+            };
+            ranked.extend(entries.iter().map(|&k| (score(k), tiebreak(k), k)));
+        }
         ranked.sort_by(|a, b| {
             let by_score = match (a.0, b.0) {
                 (Some(x), Some(y)) => y.total_cmp(&x),
@@ -2330,58 +2521,82 @@ impl Run<'_> {
         });
         let keep_count = free.map_or(ranked.len(), |f| f.min(ranked.len()));
         if keep_count < ranked.len() {
-            let out: Vec<usize> = ranked[keep_count..].iter().map(|&(_, _, k)| k).collect();
             // A left-out ticker was flat with nothing waiting: every order it
             // has in the book is from this slot.
-            let (gone, kept) = std::mem::take(&mut self.book)
-                .into_iter()
-                .partition(|p| out.contains(&p.order.ticker.0));
-            self.book = kept;
-            for &k in &out {
+            self.scratch.picked.reset(n);
+            for &(_, _, k) in &ranked[keep_count..] {
+                self.scratch.picked.insert(k);
                 self.pending_counts[k] = 0;
             }
-            for p in gone {
+            let mut gone = std::mem::take(&mut self.scratch.gone);
+            gone.clear();
+            let out = &self.scratch.picked;
+            self.book.retain(|p| {
+                let left = out.contains(p.order.ticker.0);
+                if left {
+                    gone.push(*p);
+                }
+                !left
+            });
+            for p in &gone {
                 self.result
                     .unfilled
-                    .push(unfilled(&p, t, UnfilledReason::MaxPositions));
+                    .push(unfilled(p, t, UnfilledReason::MaxPositions));
             }
+            self.scratch.gone = gone;
         }
         if keep_count > 1 {
-            let kept_tickers: Vec<usize> =
-                ranked[..keep_count].iter().map(|&(_, _, k)| k).collect();
-            let (mut entry_orders, mut other_orders): (Vec<Pending>, Vec<Pending>) =
-                std::mem::take(&mut self.book)
-                    .into_iter()
-                    .partition(|p| kept_tickers.contains(&p.order.ticker.0));
-            entry_orders.sort_by_key(|p| {
-                kept_tickers
-                    .iter()
-                    .position(|&k| k == p.order.ticker.0)
-                    .unwrap_or(usize::MAX)
+            // Kept entries' orders move to the end of the book, in rank order
+            // (stable within a ticker); the rest keep their order.
+            self.scratch.picked.reset(n);
+            if self.scratch.rank_of.len() < n {
+                self.scratch.rank_of.resize(n, usize::MAX);
+            }
+            for (r, &(_, _, k)) in ranked[..keep_count].iter().enumerate() {
+                self.scratch.picked.insert(k);
+                self.scratch.rank_of[k] = r;
+            }
+            let mut moved = std::mem::take(&mut self.scratch.entry_orders);
+            moved.clear();
+            let kept = &self.scratch.picked;
+            self.book.retain(|p| {
+                let is_kept = kept.contains(p.order.ticker.0);
+                if is_kept {
+                    moved.push(*p);
+                }
+                !is_kept
             });
-            other_orders.extend(entry_orders);
-            self.book = other_orders;
+            let rank_of = &self.scratch.rank_of;
+            moved.sort_by_key(|p| rank_of[p.order.ticker.0]);
+            self.book.extend_from_slice(&moved);
+            self.scratch.entry_orders = moved;
         }
+        self.scratch.ranked = ranked;
     }
 
     /// Applies the rules' actions, in order, then entry ordering and the position cap.
     fn apply(&mut self, t: i64, actions: &mut Vec<Action>) {
         let mut spawned: Vec<Spawn> = Vec::new();
         // Tickers whose first order on this slot was an entry.
-        let mut entries: Vec<usize> = Vec::new();
-        let mut priority: Vec<(usize, f64)> = Vec::new();
+        let mut entries = std::mem::take(&mut self.scratch.entries);
+        let mut priority = std::mem::take(&mut self.scratch.priority);
+        entries.clear();
+        priority.clear();
+        self.scratch.entry_set.reset(self.data.len());
         for action in actions.drain(..) {
             match action {
                 Action::Submit { id, order } => {
                     let k = order.ticker.0;
-                    if !entries.contains(&k) && self.is_entry(k) {
+                    if !self.scratch.entry_set.contains(k) && self.is_entry(k) {
+                        self.scratch.entry_set.insert(k);
                         entries.push(k);
                     }
                     self.book(t, id, order, None, None);
                 }
                 Action::SubmitBracket { id, order, legs } => {
                     let k = order.ticker.0;
-                    if !entries.contains(&k) && self.is_entry(k) {
+                    if !self.scratch.entry_set.contains(k) && self.is_entry(k) {
+                        self.scratch.entry_set.insert(k);
                         entries.push(k);
                     }
                     self.book(t, id, order, Some(*legs), None);
@@ -2400,14 +2615,21 @@ impl Run<'_> {
                     if self.pending_counts[ticker.0] == 0 {
                         continue;
                     }
-                    let (gone, kept) = std::mem::take(&mut self.book)
-                        .into_iter()
-                        .partition(|p| p.order.ticker == ticker);
-                    self.book = kept;
+                    // In place, both sides in book order (as a partition).
+                    let mut gone = std::mem::take(&mut self.scratch.gone);
+                    gone.clear();
+                    self.book.retain(|p| {
+                        let out = p.order.ticker == ticker;
+                        if out {
+                            gone.push(*p);
+                        }
+                        !out
+                    });
                     self.pending_counts[ticker.0] = 0;
-                    for p in gone {
-                        self.leave(&p, t, Some(UnfilledReason::Cancelled), &mut spawned);
+                    for p in &gone {
+                        self.leave(p, t, Some(UnfilledReason::Cancelled), &mut spawned);
                     }
+                    self.scratch.gone = gone;
                 }
                 Action::Modify(id, change) => {
                     let Some(i) = self.book.iter().position(|p| p.id == id) else {
@@ -2426,8 +2648,10 @@ impl Run<'_> {
             }
         }
         if !entries.is_empty() {
-            self.cap_entries(t, entries, &priority);
+            self.cap_entries(t, &mut entries, &priority);
         }
+        self.scratch.entries = entries;
+        self.scratch.priority = priority;
         if !spawned.is_empty() {
             self.spawn(t, spawned);
         }

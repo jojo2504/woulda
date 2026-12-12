@@ -50,6 +50,31 @@ pub(crate) struct SlotView<'a> {
     pub aligned_cursor: usize,
     pub portfolio: &'a Portfolio,
     pub pending: &'a [Pending],
+    /// [`Portfolio`] totals, each computed on first use in the slot: the
+    /// portfolio cannot change while rules run, and each total sums over
+    /// every ticker, so asking per ticker would cost O(tickers²) a slot.
+    pub totals: SlotTotals,
+}
+
+/// Lazily computed [`Portfolio`] totals of one slot (see [`SlotView`]).
+#[derive(Debug, Default)]
+pub(crate) struct SlotTotals {
+    equity: std::cell::Cell<Option<f64>>,
+    gross_exposure: std::cell::Cell<Option<f64>>,
+    open_positions: std::cell::Cell<Option<usize>>,
+}
+
+/// `cell`'s value, computing and keeping it first if unset.
+#[inline]
+fn memo<T: Copy>(cell: &std::cell::Cell<Option<T>>, compute: impl FnOnce() -> T) -> T {
+    match cell.get() {
+        Some(v) => v,
+        None => {
+            let v = compute();
+            cell.set(Some(v));
+            v
+        }
+    }
 }
 
 /// What a rule sees on one bar: one ticker, one slot, read only.
@@ -197,6 +222,29 @@ impl<'a> View<'a> {
     #[inline]
     pub fn portfolio(&self) -> &'a Portfolio {
         self.slot.portfolio
+    }
+
+    /// [`Portfolio::equity`] of [`portfolio`](Self::portfolio), computed
+    /// once per slot for every ticker: prefer it in per-ticker code.
+    #[inline]
+    pub fn equity(&self) -> f64 {
+        memo(&self.slot.totals.equity, || self.slot.portfolio.equity())
+    }
+
+    /// [`Portfolio::gross_exposure`], computed once per slot.
+    #[inline]
+    pub fn gross_exposure(&self) -> f64 {
+        memo(&self.slot.totals.gross_exposure, || {
+            self.slot.portfolio.gross_exposure()
+        })
+    }
+
+    /// [`Portfolio::open_positions`], computed once per slot.
+    #[inline]
+    pub fn open_positions(&self) -> usize {
+        memo(&self.slot.totals.open_positions, || {
+            self.slot.portfolio.open_positions()
+        })
     }
 
     /// Orders of the current ticker waiting in the book, submitted on
