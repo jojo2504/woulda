@@ -37,8 +37,14 @@ pub(crate) struct Pending {
 /// Outcome of one bar for one order.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Attempt {
-    /// Fills at this price. `slip` says whether slippage applies.
-    Fill { price: f64, slip: bool },
+    /// Fills at this price. `slip` says whether slippage applies; `at_open`
+    /// is `true` when the fill occurs at the bar's open (market order, or a
+    /// limit/stop gapped through at the open).
+    Fill {
+        price: f64,
+        slip: bool,
+        at_open: bool,
+    },
     /// Stays in the book.
     Wait,
     /// Leaves the book: its time in force ran out.
@@ -158,47 +164,73 @@ impl Pending {
     }
 
     /// Tries to fill on `bar`, a bar after the one it was submitted on.
-    /// `day` is the bar's local trading date, for `Day` orders.
-    pub fn attempt(&mut self, bar: &Bar, day: i64) -> Attempt {
-        let t = bar.timestamp();
+    /// `slot_t` is the bar's slot timestamp (for `GTD`), `day` is the bar's
+    /// local trading date (for `Day` orders), `penetration` is the required
+    /// intrabar limit trade-through fraction, `expire_immediate` controls
+    /// whether `IOC`/`FOK` expire on miss (set `false` on non-final intrabar
+    /// sub-bars), and `slip_price` applies slippage to a raw price (for
+    /// triggered stop-limits).
+    pub fn attempt(
+        &mut self,
+        bar: &Bar,
+        slot_t: i64,
+        day: i64,
+        penetration: f64,
+        expire_immediate: bool,
+        slip_price: impl Fn(f64) -> f64,
+    ) -> Attempt {
         match self.order.time_in_force {
             TimeInForce::Day => match self.first_day {
                 None => self.first_day = Some(day),
                 Some(first) if first != day => return Attempt::Expire,
                 Some(_) => {}
             },
-            TimeInForce::GTD(until) if t >= until => return Attempt::Expire,
+            TimeInForce::GTD(until) if slot_t >= until => return Attempt::Expire,
             _ => {}
         }
-        match self.price_on(bar) {
-            Some((price, slip)) => Attempt::Fill { price, slip },
+        match self.price_on(bar, penetration, &slip_price) {
+            Some((price, slip, at_open)) => Attempt::Fill {
+                price,
+                slip,
+                at_open,
+            },
             None => match self.order.time_in_force {
-                TimeInForce::IOC | TimeInForce::FOK => Attempt::Expire,
+                TimeInForce::IOC | TimeInForce::FOK if expire_immediate => Attempt::Expire,
                 _ => Attempt::Wait,
             },
         }
     }
 
-    /// Fill price on `bar`, and whether slippage applies. Updates the
-    /// trigger and trailing state when the order does not fill.
-    fn price_on(&mut self, bar: &Bar) -> Option<(f64, bool)> {
+    /// Fill price on `bar`, whether slippage applies, and whether the fill
+    /// occurred at the bar's open. Updates trigger and trailing state when
+    /// the order does not fill.
+    fn price_on(
+        &mut self,
+        bar: &Bar,
+        penetration: f64,
+        slip_price: &impl Fn(f64) -> f64,
+    ) -> Option<(f64, bool, bool)> {
         let buy = self.order.side == Side::Buy;
         let (open, high, low) = (bar.open(), bar.high(), bar.low());
         if let Some(limit_price) = self.triggered {
-            return limit(buy, limit_price, open, high, low).map(|p| (p, false));
+            return limit(buy, limit_price, open, high, low, penetration);
         }
         match self.order.kind {
-            OrderKind::Market => Some((open, true)),
-            OrderKind::Limit { price } => limit(buy, price, open, high, low).map(|p| (p, false)),
-            OrderKind::Stop { trigger } => stop(buy, trigger, open, high, low).map(|p| (p, true)),
-            OrderKind::StopLimit { trigger, price } => self.stop_limit(buy, trigger, price, bar),
+            OrderKind::Market => Some((open, true, true)),
+            OrderKind::Limit { price } => limit(buy, price, open, high, low, penetration),
+            OrderKind::Stop { trigger } => {
+                stop(buy, trigger, open, high, low).map(|(p, at_open)| (p, true, at_open))
+            }
+            OrderKind::StopLimit { trigger, price } => {
+                self.stop_limit(buy, trigger, price, bar, slip_price)
+            }
             OrderKind::TrailingStop { offset } => {
                 let trigger = self.trail_stop(buy, offset);
                 let fill = stop(buy, trigger, open, high, low);
                 if fill.is_none() {
                     self.follow(buy, high, low);
                 }
-                fill.map(|p| (p, true))
+                fill.map(|(p, at_open)| (p, true, at_open))
             }
             OrderKind::TrailingStopLimit {
                 offset,
@@ -210,7 +242,7 @@ impl Pending {
                 } else {
                     trigger - limit_offset
                 };
-                let fill = self.stop_limit(buy, trigger, price, bar);
+                let fill = self.stop_limit(buy, trigger, price, bar, slip_price);
                 if fill.is_none() && self.triggered.is_none() {
                     self.follow(buy, high, low);
                 }
@@ -219,19 +251,26 @@ impl Pending {
         }
     }
 
-    /// Stop-limit: once triggered, fills only at `price` or better. If the
-    /// trigger bar cannot, it waits as a limit order.
+    /// Stop-limit: once triggered, applies slippage to the trigger price and
+    /// fills only if the slipped price still satisfies `price`. Otherwise it
+    /// waits as a limit order at `price` from the next bar.
     fn stop_limit(
         &mut self,
         buy: bool,
         trigger: f64,
         price: f64,
         bar: &Bar,
-    ) -> Option<(f64, bool)> {
-        let hit = stop(buy, trigger, bar.open(), bar.high(), bar.low())?;
-        let acceptable = if buy { hit <= price } else { hit >= price };
+        slip_price: &impl Fn(f64) -> f64,
+    ) -> Option<(f64, bool, bool)> {
+        let (hit, at_open) = stop(buy, trigger, bar.open(), bar.high(), bar.low())?;
+        let slipped = slip_price(hit);
+        let acceptable = if buy {
+            slipped <= price
+        } else {
+            slipped >= price
+        };
         if acceptable {
-            Some((hit, false))
+            Some((slipped, false, at_open))
         } else {
             self.triggered = Some(price);
             None
@@ -258,35 +297,53 @@ impl Pending {
     }
 }
 
-/// Limit fill price: `open` if it already satisfies the limit, else the
-/// limit if the bar reaches it.
-fn limit(buy: bool, price: f64, open: f64, high: f64, low: f64) -> Option<f64> {
+/// Limit fill `(price, slip, at_open)`: `open` (with slippage, `at_open = true`)
+/// if the open gaps through the limit, else `price` (no slippage, `at_open = false`)
+/// if the bar reaches `price` (or penetrates by `penetration` when positive).
+fn limit(
+    buy: bool,
+    price: f64,
+    open: f64,
+    high: f64,
+    low: f64,
+    penetration: f64,
+) -> Option<(f64, bool, bool)> {
     if buy {
         if open <= price {
-            Some(open)
+            Some((open, true, true))
         } else {
-            (low <= price).then_some(price)
+            let threshold = if penetration == 0.0 {
+                price
+            } else {
+                price * (1.0 - penetration)
+            };
+            (low <= threshold).then_some((price, false, false))
         }
     } else if open >= price {
-        Some(open)
+        Some((open, true, true))
     } else {
-        (high >= price).then_some(price)
+        let threshold = if penetration == 0.0 {
+            price
+        } else {
+            price * (1.0 + penetration)
+        };
+        (high >= threshold).then_some((price, false, false))
     }
 }
 
-/// Stop fill price: `open` if it is already past the trigger, else the
-/// trigger if the bar reaches it.
-fn stop(buy: bool, trigger: f64, open: f64, high: f64, low: f64) -> Option<f64> {
+/// Stop fill `(price, at_open)`: `open` (`at_open = true`) if it is already
+/// past the trigger, else `trigger` (`at_open = false`) if the bar reaches it.
+fn stop(buy: bool, trigger: f64, open: f64, high: f64, low: f64) -> Option<(f64, bool)> {
     if buy {
         if open >= trigger {
-            Some(open)
+            Some((open, true))
         } else {
-            (high >= trigger).then_some(trigger)
+            (high >= trigger).then_some((trigger, false))
         }
     } else if open <= trigger {
-        Some(open)
+        Some((open, true))
     } else {
-        (low <= trigger).then_some(trigger)
+        (low <= trigger).then_some((trigger, false))
     }
 }
 
@@ -303,16 +360,24 @@ mod tests {
         Pending::new(0, order, reference, None, None)
     }
 
-    fn fill(price: f64, slip: bool) -> Attempt {
-        Attempt::Fill { price, slip }
+    fn fill(price: f64, slip: bool, at_open: bool) -> Attempt {
+        Attempt::Fill {
+            price,
+            slip,
+            at_open,
+        }
+    }
+
+    fn try_bar(p: &mut Pending, bar: &Bar, day: i64) -> Attempt {
+        p.attempt(bar, bar.timestamp(), day, 0.0, true, |x| x)
     }
 
     #[test]
     fn market_fills_at_open() {
         let mut p = pending(Side::Buy, OrderKind::Market, TimeInForce::GTC, 0.0);
         assert_eq!(
-            p.attempt(&test_bar(0, 10.0, 12.0, 9.0, 11.0), 0),
-            fill(10.0, true)
+            try_bar(&mut p, &test_bar(0, 10.0, 12.0, 9.0, 11.0), 0),
+            fill(10.0, true, true)
         );
     }
 
@@ -321,17 +386,17 @@ mod tests {
         let kind = OrderKind::Limit { price: 9.5 };
         let mut p = pending(Side::Buy, kind, TimeInForce::GTC, 0.0);
         assert_eq!(
-            p.attempt(&test_bar(0, 10.0, 12.0, 9.8, 11.0), 0),
+            try_bar(&mut p, &test_bar(0, 10.0, 12.0, 9.8, 11.0), 0),
             Attempt::Wait
         );
         assert_eq!(
-            p.attempt(&test_bar(0, 10.0, 12.0, 9.0, 11.0), 0),
-            fill(9.5, false)
+            try_bar(&mut p, &test_bar(0, 10.0, 12.0, 9.0, 11.0), 0),
+            fill(9.5, false, false)
         );
-        // Gap down through the limit: fills at the better open.
+        // Gap down through the limit: fills at the open, marketable (slips).
         assert_eq!(
-            p.attempt(&test_bar(0, 9.0, 9.2, 8.0, 9.1), 0),
-            fill(9.0, false)
+            try_bar(&mut p, &test_bar(0, 9.0, 9.2, 8.0, 9.1), 0),
+            fill(9.0, true, true)
         );
     }
 
@@ -340,17 +405,17 @@ mod tests {
         let kind = OrderKind::Stop { trigger: 9.0 };
         let mut p = pending(Side::Sell, kind, TimeInForce::GTC, 0.0);
         assert_eq!(
-            p.attempt(&test_bar(0, 10.0, 12.0, 9.5, 11.0), 0),
+            try_bar(&mut p, &test_bar(0, 10.0, 12.0, 9.5, 11.0), 0),
             Attempt::Wait
         );
         assert_eq!(
-            p.attempt(&test_bar(0, 10.0, 12.0, 8.5, 11.0), 0),
-            fill(9.0, true)
+            try_bar(&mut p, &test_bar(0, 10.0, 12.0, 8.5, 11.0), 0),
+            fill(9.0, true, false)
         );
         // Gap down through the stop: fills at the worse open.
         assert_eq!(
-            p.attempt(&test_bar(0, 8.0, 8.5, 7.5, 8.2), 0),
-            fill(8.0, true)
+            try_bar(&mut p, &test_bar(0, 8.0, 8.5, 7.5, 8.2), 0),
+            fill(8.0, true, true)
         );
     }
 
@@ -363,13 +428,13 @@ mod tests {
         let mut p = pending(Side::Sell, kind, TimeInForce::GTC, 0.0);
         // Gaps to 8.0, below the 8.8 limit: triggered, but no fill.
         assert_eq!(
-            p.attempt(&test_bar(0, 8.0, 8.5, 7.5, 8.2), 0),
+            try_bar(&mut p, &test_bar(0, 8.0, 8.5, 7.5, 8.2), 0),
             Attempt::Wait
         );
         // Now a plain sell limit at 8.8.
         assert_eq!(
-            p.attempt(&test_bar(0, 8.2, 9.0, 8.1, 8.5), 0),
-            fill(8.8, false)
+            try_bar(&mut p, &test_bar(0, 8.2, 9.0, 8.1, 8.5), 0),
+            fill(8.8, false, false)
         );
     }
 
@@ -381,12 +446,12 @@ mod tests {
         let mut p = pending(Side::Sell, kind, TimeInForce::GTC, 10.0);
         // Stop at 9; low 9.5 holds; the high of 12 moves the stop to 11.
         assert_eq!(
-            p.attempt(&test_bar(0, 10.0, 12.0, 9.5, 11.5), 0),
+            try_bar(&mut p, &test_bar(0, 10.0, 12.0, 9.5, 11.5), 0),
             Attempt::Wait
         );
         assert_eq!(
-            p.attempt(&test_bar(0, 11.5, 11.8, 10.5, 11.0), 0),
-            fill(11.0, true)
+            try_bar(&mut p, &test_bar(0, 11.5, 11.8, 10.5, 11.0), 0),
+            fill(11.0, true, false)
         );
     }
 
@@ -399,8 +464,8 @@ mod tests {
         // Stop at 9. The bar reaches 20 and 8.5: the stop fills at 9, it is
         // not first moved to 18.
         assert_eq!(
-            p.attempt(&test_bar(0, 10.0, 20.0, 8.5, 15.0), 0),
-            fill(9.0, true)
+            try_bar(&mut p, &test_bar(0, 10.0, 20.0, 8.5, 15.0), 0),
+            fill(9.0, true, false)
         );
     }
 
@@ -409,21 +474,24 @@ mod tests {
         let kind = OrderKind::Limit { price: 1.0 };
         let mut p = pending(Side::Buy, kind, TimeInForce::Day, 0.0);
         assert_eq!(
-            p.attempt(
+            try_bar(
+                &mut p,
                 &test_bar(DAY + 60, 2.0, 2.0, 2.0, 2.0),
                 (DAY + 60).div_euclid(DAY)
             ),
             Attempt::Wait
         );
         assert_eq!(
-            p.attempt(
+            try_bar(
+                &mut p,
                 &test_bar(DAY + 120, 2.0, 2.0, 2.0, 2.0),
                 (DAY + 120).div_euclid(DAY)
             ),
             Attempt::Wait
         );
         assert_eq!(
-            p.attempt(
+            try_bar(
+                &mut p,
                 &test_bar(2 * DAY, 2.0, 2.0, 2.0, 2.0),
                 (2 * DAY).div_euclid(DAY)
             ),
@@ -436,7 +504,7 @@ mod tests {
         let kind = OrderKind::Limit { price: 1.0 };
         let mut p = pending(Side::Buy, kind, TimeInForce::IOC, 0.0);
         assert_eq!(
-            p.attempt(&test_bar(0, 2.0, 2.0, 2.0, 2.0), 0),
+            try_bar(&mut p, &test_bar(0, 2.0, 2.0, 2.0, 2.0), 0),
             Attempt::Expire
         );
     }
@@ -446,11 +514,15 @@ mod tests {
         let kind = OrderKind::Limit { price: 1.0 };
         let mut p = pending(Side::Buy, kind, TimeInForce::GTD(DAY), 0.0);
         assert_eq!(
-            p.attempt(&test_bar(0, 2.0, 2.0, 2.0, 2.0), 0),
+            try_bar(&mut p, &test_bar(0, 2.0, 2.0, 2.0, 2.0), 0),
             Attempt::Wait
         );
         assert_eq!(
-            p.attempt(&test_bar(DAY, 2.0, 2.0, 2.0, 2.0), (DAY).div_euclid(DAY)),
+            try_bar(
+                &mut p,
+                &test_bar(DAY, 2.0, 2.0, 2.0, 2.0),
+                (DAY).div_euclid(DAY)
+            ),
             Attempt::Expire
         );
     }

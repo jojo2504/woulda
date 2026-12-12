@@ -158,6 +158,17 @@ impl Bar {
     pub fn known_at(&self) -> i64 {
         self.known_at
     }
+
+    /// Copy of this bar with synthetic OHLC bounds, used for entry-bar
+    /// bracket exit checks starting from the entry's fill price.
+    pub(crate) fn with_ohl(&self, open: f64, high: f64, low: f64) -> Self {
+        Self {
+            open,
+            high,
+            low,
+            ..*self
+        }
+    }
 }
 
 macro_rules! impl_bar_data {

@@ -6,11 +6,15 @@
 //! tickers with a bar there take part:
 //!
 //! 1. **Advance**: their cursors move to the new bar.
-//! 2. **Carry**: on a margin account, interest on negative cash and the
-//!    borrow fee on shorts are charged for the time since the last slot,
-//!    and perpetuals pay their funding (feature `crypto`).
-//! 3. **Fill**: open orders on them try to fill on that bar
-//!    (sells first, then buys, each in submission order).
+//! 2. **Carry**: interest on negative free cash (cash excluding spot short
+//!    proceeds), positive free-cash yield, short rebates and borrow fees
+//!    accrue for the time since the last slot, and perpetuals pay their
+//!    funding (feature `crypto`).
+//! 3. **Fill**: open orders on them try to fill on that bar in four
+//!    deterministic causal classes (at-open reducing, at-open opening,
+//!    intrabar opening, intrabar reducing; submission order within each
+//!    class), followed by an entry-bar pass for newly spawned bracket exits
+//!    (or walked chronologically across finer bars under [`Config::with_intrabar`]).
 //! 4. **Liquidate**: with margin (a margin account or derivatives), each
 //!    price moves from its open to its worst price of the bar (or along
 //!    finer bars, see [`Config::with_intrabar`]). An isolated position
@@ -39,7 +43,7 @@ use yahoo_finance_api::{YahooConnector, YahooError};
 
 pub use crate::backtest::ctx::{Ctx, View};
 
-use crate::backtest::config::{Config, DataPolicy, EntryTiebreak, TickerId, Warmup};
+use crate::backtest::config::{Config, DataPolicy, EntryTiebreak, Rate, TickerId, Warmup};
 use crate::backtest::ctx::Action;
 use crate::backtest::errors::SetupError;
 use crate::backtest::fill::{Attempt, Legs, Pending};
@@ -140,8 +144,8 @@ impl<R: Payable> Engine<R> {
     }
 
     /// Sets the finer bars of one ticker, replacing any previous ones, for
-    /// [`Config::with_intrabar`]. Bad bars are dropped. They are only read
-    /// to resolve margin calls inside a bar.
+    /// [`Config::with_intrabar`]. Bad bars are dropped. They resolve both
+    /// order/bracket fills and margin calls inside a bar.
     ///
     /// # Errors
     ///
@@ -721,11 +725,14 @@ fn simulate<Q: Payable>(
         if t < start {
             continue; // warm-up
         }
-        if let Some(prev) = last_slot {
-            run.carry(t - prev);
+        let cash_return = if let Some(prev) = last_slot {
+            let cr = run.carry(t - prev);
             #[cfg(feature = "crypto")]
             run.funding(prev, t);
-        }
+            cr
+        } else {
+            0.0
+        };
         last_slot = Some(t);
         run.corporate_actions(t);
         run.fill(t);
@@ -739,6 +746,7 @@ fn simulate<Q: Payable>(
             equity,
             cash: run.portfolio.cash(),
             gross_exposure,
+            cash_return,
         });
         if margin_call {
             continue;
@@ -860,13 +868,28 @@ struct Run<'a> {
 /// Buffers of [`Run::fill`], reused from slot to slot.
 #[derive(Default)]
 struct Scratch {
-    hits: Vec<(usize, f64, bool)>,
+    hits: Vec<(usize, f64, bool, bool)>,
     expired: Vec<usize>,
     done: Vec<bool>,
 }
 
-/// Bracket exits to place: (entry, quantity, reference price).
-type Spawn = (Pending, f64, f64);
+/// Bracket exits to place.
+struct Spawn {
+    entry: Pending,
+    quantity: f64,
+    reference: f64,
+    /// When `Some(at_open)`, spawned from a fill on the current bar and
+    /// eligible for the entry-bar bracket exit pass.
+    entry_bar_at_open: Option<bool>,
+}
+
+/// Newly spawned bracket exit eligible for evaluation on its entry bar.
+struct EntryBarExit {
+    id: OrderId,
+    fill_price: f64,
+    is_stop_loss: bool,
+    at_open: bool,
+}
 
 impl Run<'_> {
     /// Moves the cursors of the tickers with a bar at `t`.
@@ -1493,26 +1516,86 @@ impl Run<'_> {
         true
     }
 
-    /// Interest on negative cash and borrow fees on shorts for `dt` seconds.
-    fn carry(&mut self, dt: i64) {
-        let Some(m) = self.config.margin else {
-            return;
-        };
-        let years = dt as f64 / YEAR;
-        let cash = self.portfolio.cash();
-        if cash < 0.0 {
-            self.portfolio.charge(-cash * m.interest_rate * years);
-        }
-        for k in 0..self.data.len() {
-            let pos = *self.portfolio.position(TickerId(k));
-            if pos.is_short() && !pos.is_derivative() {
-                let fee = pos.exposure() * m.borrow_rate * years;
-                self.portfolio.charge(fee);
-                if let Some(i) = self.open_trade[k] {
-                    self.result.trades[i].pnl -= fee;
+    /// Evaluates an annual [`Rate`] using the latest close known before the
+    /// current slot (for [`Rate::Series`]) to avoid lookahead on rate accrual.
+    fn resolve_rate(&self, rate: Rate) -> f64 {
+        match rate {
+            Rate::Fixed(r) => r,
+            Rate::Series {
+                ticker,
+                spread,
+                floor,
+            } => {
+                let close = self
+                    .config
+                    .ticker
+                    .iter()
+                    .position(|&t| t == ticker)
+                    .and_then(|k| {
+                        let idx = if self.active[k] && self.cursors[k] >= 2 {
+                            Some(self.cursors[k] - 2)
+                        } else {
+                            self.cursors[k].checked_sub(1)
+                        };
+                        self.data[k].get(idx?)
+                    })
+                    .map(BarData::close);
+                match close {
+                    Some(c) => (c / 100.0 + spread).max(floor),
+                    None => floor,
                 }
             }
         }
+    }
+
+    /// Interest on negative free cash (excluding spot short-sale proceeds),
+    /// positive free-cash yield, short rebates and borrow fees for `dt`
+    /// seconds. Returns the step's realized risk-free cash accrual fraction.
+    fn carry(&mut self, dt: i64) -> f64 {
+        let years = dt as f64 / YEAR;
+        let cash_r = self.resolve_rate(self.config.cash_rate);
+        let cash_return = cash_r * years;
+
+        let mut spot_short_mv = 0.0;
+        for k in 0..self.data.len() {
+            let pos = *self.portfolio.position(TickerId(k));
+            if pos.is_short() && !pos.is_derivative() {
+                spot_short_mv += pos.exposure();
+            }
+        }
+
+        let interest_base = self.portfolio.cash() - spot_short_mv;
+        if interest_base < 0.0 {
+            let margin_r = match self.config.margin_rate {
+                Some(rate) => self.resolve_rate(rate),
+                None => self.config.margin.map_or(0.0, |m| m.interest_rate),
+            };
+            if margin_r > 0.0 {
+                self.portfolio.charge(-interest_base * margin_r * years);
+            }
+        } else if interest_base > 0.0 && cash_r > 0.0 {
+            self.portfolio.charge(-interest_base * cash_r * years);
+        }
+
+        if let Some(m) = self.config.margin {
+            if m.short_rebate > 0.0 && spot_short_mv > 0.0 {
+                self.portfolio
+                    .charge(-spot_short_mv * m.short_rebate * years);
+            }
+            if m.borrow_rate > 0.0 {
+                for k in 0..self.data.len() {
+                    let pos = *self.portfolio.position(TickerId(k));
+                    if pos.is_short() && !pos.is_derivative() {
+                        let fee = pos.exposure() * m.borrow_rate * years;
+                        self.portfolio.charge(fee);
+                        if let Some(i) = self.open_trade[k] {
+                            self.result.trades[i].pnl -= fee;
+                        }
+                    }
+                }
+            }
+        }
+        cash_return
     }
 
     /// Funding of perpetuals for the payments in `(from, to]`, at each
@@ -1819,59 +1902,184 @@ impl Run<'_> {
         reason: Option<UnfilledReason>,
         spawned: &mut Vec<Spawn>,
     ) {
+        let reference = self.last(p.order.ticker.0).map_or(0.0, |b| b.close());
+        self.leave_with(p, t, reason, reference, None, spawned);
+    }
+
+    fn leave_with(
+        &mut self,
+        p: &Pending,
+        t: i64,
+        reason: Option<UnfilledReason>,
+        reference: f64,
+        entry_bar_at_open: Option<bool>,
+        spawned: &mut Vec<Spawn>,
+    ) {
         if let Some(reason) = reason {
             self.result.unfilled.push(unfilled(p, t, reason));
         }
         if p.legs.is_some() && p.filled > DUST {
-            let reference = self.last(p.order.ticker.0).map_or(0.0, |b| b.close());
-            spawned.push((p.clone(), p.filled, reference));
+            spawned.push(Spawn {
+                entry: p.clone(),
+                quantity: p.filled,
+                reference,
+                entry_bar_at_open,
+            });
         }
     }
 
-    /// Books bracket exits.
-    fn spawn(&mut self, t: i64, spawned: Vec<Spawn>) {
-        for (entry, quantity, reference) in spawned {
-            let Some(legs) = entry.legs else { continue };
-            let side = match entry.order.side {
+    /// Books bracket exits (marked `reduce_only`) and returns those eligible
+    /// for evaluation on the entry bar.
+    fn spawn(&mut self, t: i64, spawned: Vec<Spawn>) -> Vec<EntryBarExit> {
+        let mut entry_exits = Vec::new();
+        for item in spawned {
+            let Some(legs) = item.entry.legs else {
+                continue;
+            };
+            let side = match item.entry.order.side {
                 Side::Buy => Side::Sell,
                 Side::Sell => Side::Buy,
             };
             // Stop loss first: it wins if both exits hit one bar.
-            for kind in [legs.stop_loss, legs.take_profit].into_iter().flatten() {
+            for (is_stop_loss, kind) in [(true, legs.stop_loss), (false, legs.take_profit)] {
+                let Some(kind) = kind else { continue };
                 let id = self.next_id;
                 self.next_id += 1;
-                let exit = Order::new(entry.order.ticker, side, kind, quantity);
-                self.book(t, id, exit, None, Some(entry.id));
+                let exit = Order::new(item.entry.order.ticker, side, kind, item.quantity)
+                    .with_reduce_only(true);
+                self.book(t, id, exit, None, Some(item.entry.id));
                 // Trailing exits start from the entry's fill price.
                 if let Some(p) = self.book.last_mut()
                     && p.id == id
                 {
-                    *p = Pending::new(id, exit, reference, None, Some(entry.id));
+                    *p = Pending::new(id, exit, item.reference, None, Some(item.entry.id));
+                    if let Some(at_open) = item.entry_bar_at_open {
+                        entry_exits.push(EntryBarExit {
+                            id,
+                            fill_price: item.reference,
+                            is_stop_loss,
+                            at_open,
+                        });
+                    }
                 }
             }
+        }
+        entry_exits
+    }
+
+    /// Whether `order` strictly reduces the live position on its ticker.
+    fn reduces_position(&self, order: Order) -> bool {
+        let held = self.portfolio.position(order.ticker).quantity();
+        match order.side {
+            Side::Buy => held < -DUST,
+            Side::Sell => held > DUST,
+        }
+    }
+
+    /// Finer bars covering slot `t` for ticker `k`, if complete (non-empty
+    /// and reaching both high and low of the coarse bar within tolerance).
+    fn intrabar_bars(&self, k: usize, t: i64) -> Option<&[(i64, Bar)]> {
+        self.config.intrabar?;
+        let bar = self.current(k)?;
+        let subs = self.intrabar.get(k)?;
+        let lo = subs.partition_point(|(slot, _)| *slot < t);
+        let hi = subs.partition_point(|(slot, _)| *slot <= t);
+        let slice = subs.get(lo..hi)?;
+        if slice.is_empty() {
+            return None;
+        }
+        let sub_low = slice
+            .iter()
+            .map(|(_, b)| b.low())
+            .fold(f64::INFINITY, f64::min);
+        let sub_high = slice
+            .iter()
+            .map(|(_, b)| b.high())
+            .fold(f64::NEG_INFINITY, f64::max);
+        let low_ok = sub_low <= bar.low() + INTRABAR_TOLERANCE * bar.low().abs();
+        let high_ok = sub_high >= bar.high() - INTRABAR_TOLERANCE * bar.high().abs();
+        (low_ok && high_ok).then_some(slice)
+    }
+
+    /// Local trading date of ticker `k` at slot `t`, for `Day` orders.
+    fn day_of(&self, k: usize, t: i64) -> i64 {
+        match self.config.interval {
+            Interval::D1 | Interval::W1 => t.div_euclid(DAY),
+            _ => (t + self.config.session_offset[k]).div_euclid(DAY),
         }
     }
 
     /// Tries every open order of the tickers that have a bar at `t`.
+    /// When [`Config::with_intrabar`] is active and finer bars resolve a
+    /// ticker's bar, walks those finer bars in chronological order.
     fn fill(&mut self, t: i64) {
         if self.book.is_empty() {
             return;
         }
-        let data = self.data;
-        let (cursors, active) = (&self.cursors, &self.active);
-        let current = |k: usize| -> Option<&Bar> {
-            if *active.get(k)? {
-                data[k].get(cursors[k].checked_sub(1)?)
-            } else {
-                None
+        let n = self.data.len();
+        if self.config.intrabar.is_some() {
+            let mut has_order = vec![false; n];
+            for p in &self.book {
+                if let Some(slot) = has_order.get_mut(p.order.ticker.0) {
+                    *slot = true;
+                }
             }
-        };
+            let mut resolved = vec![false; n];
+            let mut last_ts = vec![i64::MIN; n];
+            let mut sub_events: Vec<(i64, usize, Bar)> = Vec::new();
+            let mut any_resolved = false;
+            let mut any_unresolved = false;
+            for k in 0..n {
+                if !has_order[k] || self.current(k).is_none() {
+                    continue;
+                }
+                if let Some(subs) = self.intrabar_bars(k, t) {
+                    resolved[k] = true;
+                    any_resolved = true;
+                    for &(_, b) in subs {
+                        let ts = b.timestamp();
+                        last_ts[k] = last_ts[k].max(ts);
+                        sub_events.push((ts, k, b));
+                    }
+                } else {
+                    any_unresolved = true;
+                }
+            }
+            if any_resolved {
+                sub_events.sort_by_key(|&(ts, k, _)| (ts, k));
+                let mut i = 0;
+                while i < sub_events.len() && !self.book.is_empty() {
+                    let ts = sub_events[i].0;
+                    let mut bars: Vec<Option<Bar>> = vec![None; n];
+                    while i < sub_events.len() && sub_events[i].0 == ts {
+                        let (_, k, b) = sub_events[i];
+                        bars[k] = Some(b);
+                        i += 1;
+                    }
+                    self.fill_pass(t, &bars, |k| ts == last_ts[k]);
+                }
+                if any_unresolved && !self.book.is_empty() {
+                    let bars: Vec<Option<Bar>> = (0..n)
+                        .map(|k| (!resolved[k]).then(|| self.current(k).copied()).flatten())
+                        .collect();
+                    self.fill_pass(t, &bars, |_| true);
+                }
+                return;
+            }
+        }
+        let bars: Vec<Option<Bar>> = (0..n).map(|k| self.current(k).copied()).collect();
+        self.fill_pass(t, &bars, |_| true);
+    }
+
+    /// Runs one fill pass against `bars` (indexed by ticker), followed by an
+    /// entry-bar pass for any newly spawned bracket exits.
+    fn fill_pass(
+        &mut self,
+        t: i64,
+        bars: &[Option<Bar>],
+        expire_immediate: impl Fn(usize) -> bool,
+    ) {
         let config = self.config;
-        // Local trading date of a bar, for `Day` orders.
-        let day_of = |k: usize, t: i64| match config.interval {
-            Interval::D1 | Interval::W1 => t.div_euclid(DAY),
-            _ => (t + config.session_offset[k]).div_euclid(DAY),
-        };
         // Buffers kept between slots: no allocation per slot.
         let mut hits = std::mem::take(&mut self.scratch.hits);
         let mut expired = std::mem::take(&mut self.scratch.expired);
@@ -1881,17 +2089,46 @@ impl Run<'_> {
         done.clear();
         for (i, p) in self.book.iter_mut().enumerate() {
             let k = p.order.ticker.0;
-            let Some(bar) = current(k) else {
+            let Some(bar) = bars.get(k).copied().flatten() else {
                 continue;
             };
-            match p.attempt(bar, day_of(k, t)) {
-                Attempt::Fill { price, slip } => hits.push((i, price, slip)),
+            let day = match config.interval {
+                Interval::D1 | Interval::W1 => t.div_euclid(DAY),
+                _ => (t + config.session_offset[k]).div_euclid(DAY),
+            };
+            let side = p.order.side;
+            match p.attempt(
+                &bar,
+                t,
+                day,
+                config.limit_penetration,
+                expire_immediate(k),
+                |raw| config.slipped(k, side, raw),
+            ) {
+                Attempt::Fill {
+                    price,
+                    slip,
+                    at_open,
+                } => hits.push((i, price, slip, at_open)),
                 Attempt::Wait => {}
                 Attempt::Expire => expired.push(i),
             }
         }
-        // Sells free cash for buys. Book order is submission order.
-        hits.sort_by_key(|&(i, _, _)| (self.book[i].order.side == Side::Buy, i));
+        // 4-class deterministic causal fill ordering:
+        // 0: at_open && reduces_position
+        // 1: at_open && !reduces_position
+        // 2: !at_open && !reduces_position
+        // 3: !at_open && reduces_position
+        hits.sort_by_key(|&(i, _, _, at_open)| {
+            let reduces = self.reduces_position(self.book[i].order);
+            let class: u8 = match (at_open, reduces) {
+                (true, true) => 0,
+                (true, false) => 1,
+                (false, false) => 2,
+                (false, true) => 3,
+            };
+            (class, i)
+        });
 
         // Orders leaving the book, by book index. Few brackets per slot: a Vec.
         done.resize(self.book.len(), false);
@@ -1902,31 +2139,51 @@ impl Run<'_> {
             done[i] = true;
             self.leave(&p, t, Some(UnfilledReason::Expired), &mut spawned);
         }
-        for &(i, raw, slip) in &hits {
+        for &(i, raw, slip, at_open) in &hits {
             let p = self.book[i].clone();
             if p.oco.is_some_and(|g| filled_groups.contains(&g)) {
                 continue; // its bracket sibling filled first: cancelled below
             }
-            let Some(volume) = self.current(p.order.ticker.0).map(|b| b.volume() as f64) else {
+            let k = p.order.ticker.0;
+            let Some(bar) = bars.get(k).copied().flatten() else {
                 continue;
             };
             let remaining = p.remaining();
+            let (target_qty, clamped_reduce_only) = if p.order.reduce_only {
+                let held = self.portfolio.position(p.order.ticker).quantity();
+                let reduces = match p.order.side {
+                    Side::Buy => held < -DUST,
+                    Side::Sell => held > DUST,
+                };
+                if !reduces {
+                    done[i] = true;
+                    self.leave(&p, t, Some(UnfilledReason::ReduceOnly), &mut spawned);
+                    continue;
+                }
+                let max_reduce = held.abs();
+                let clamped = remaining > max_reduce + DUST;
+                (remaining.min(max_reduce), clamped)
+            } else {
+                (remaining, false)
+            };
+            let volume = bar.volume() as f64;
             let capacity = self
                 .config
                 .volume_limit
                 .map_or(f64::INFINITY, |f| f * volume);
-            let quantity = remaining.min(capacity);
-            let complete = quantity >= remaining - DUST;
+            let quantity = target_qty.min(capacity);
+            let complete_target = quantity >= target_qty - DUST;
+            let complete_order = quantity >= remaining - DUST;
             let tif = p.order.time_in_force;
             let immediate = matches!(tif, TimeInForce::IOC | TimeInForce::FOK);
-            if quantity <= DUST || (!complete && tif == TimeInForce::FOK) {
-                if immediate {
+            if quantity <= DUST || (!complete_target && tif == TimeInForce::FOK) {
+                if immediate && expire_immediate(k) {
                     done[i] = true;
                     self.leave(&p, t, Some(UnfilledReason::Expired), &mut spawned);
                 }
                 continue;
             }
-            if !complete && tif == TimeInForce::AON {
+            if !complete_target && tif == TimeInForce::AON {
                 continue;
             }
             match self.execute(&p, quantity, raw, slip, t) {
@@ -1939,15 +2196,38 @@ impl Run<'_> {
                     if let Some(reason) = short {
                         // Fitted to the cash: the rest cannot fill.
                         done[i] = true;
-                        self.leave(&p, t, Some(reason), &mut spawned);
-                    } else if complete {
+                        self.leave_with(
+                            &p,
+                            t,
+                            Some(reason),
+                            fill.price,
+                            Some(at_open),
+                            &mut spawned,
+                        );
+                    } else if complete_order {
                         done[i] = true;
                         if p.legs.is_some() {
-                            spawned.push((p.clone(), p.filled, fill.price));
+                            spawned.push(Spawn {
+                                entry: p.clone(),
+                                quantity: p.filled,
+                                reference: fill.price,
+                                entry_bar_at_open: Some(at_open),
+                            });
                         }
-                    } else if tif == TimeInForce::IOC {
+                    } else if clamped_reduce_only && complete_target {
+                        // Reduce-only order flattened the live position; drop remainder.
                         done[i] = true;
-                        self.leave(&p, t, Some(UnfilledReason::Expired), &mut spawned);
+                        self.leave(&p, t, Some(UnfilledReason::ReduceOnly), &mut spawned);
+                    } else if tif == TimeInForce::IOC && expire_immediate(k) {
+                        done[i] = true;
+                        self.leave_with(
+                            &p,
+                            t,
+                            Some(UnfilledReason::Expired),
+                            fill.price,
+                            Some(at_open),
+                            &mut spawned,
+                        );
                     }
                     self.result.fills.push(fill);
                 }
@@ -1979,7 +2259,136 @@ impl Run<'_> {
             expired,
             done,
         };
-        self.spawn(t, spawned);
+        let entry_exits = self.spawn(t, spawned);
+        if !entry_exits.is_empty() {
+            self.fill_entry_bar_exits(t, bars, entry_exits);
+        }
+    }
+
+    /// Second pass on bar `t` for bracket exits newly spawned during `fill_pass`.
+    /// Stop-loss runs for every entry type; take-profit runs only when the entry
+    /// filled at the open. Treated as class 3 (intrabar reducing) and `reduce_only`.
+    fn fill_entry_bar_exits(
+        &mut self,
+        t: i64,
+        bars: &[Option<Bar>],
+        entry_exits: Vec<EntryBarExit>,
+    ) {
+        let mut filled_groups: Vec<OrderId> = Vec::new();
+        let mut done_ids: Vec<OrderId> = Vec::new();
+        for ex in entry_exits {
+            if !ex.is_stop_loss && !ex.at_open {
+                continue;
+            }
+            let Some(i) = self.book.iter().position(|p| p.id == ex.id) else {
+                continue;
+            };
+            if self.book[i].oco.is_some_and(|g| filled_groups.contains(&g)) {
+                continue;
+            }
+            let k = self.book[i].order.ticker.0;
+            let Some(bar) = bars.get(k).copied().flatten() else {
+                continue;
+            };
+            let side = self.book[i].order.side;
+            let synth = if ex.at_open {
+                bar.with_ohl(
+                    ex.fill_price,
+                    bar.high().max(ex.fill_price),
+                    bar.low().min(ex.fill_price),
+                )
+            } else if side == Side::Buy {
+                bar.with_ohl(
+                    ex.fill_price,
+                    bar.high().max(ex.fill_price),
+                    ex.fill_price.min(bar.close()),
+                )
+            } else {
+                bar.with_ohl(
+                    ex.fill_price,
+                    ex.fill_price.max(bar.close()),
+                    bar.low().min(ex.fill_price),
+                )
+            };
+            let day = self.day_of(k, t);
+            let config = self.config;
+            let attempt =
+                self.book[i].attempt(&synth, t, day, config.limit_penetration, false, |raw| {
+                    config.slipped(k, side, raw)
+                });
+            let Attempt::Fill {
+                price: raw, slip, ..
+            } = attempt
+            else {
+                continue;
+            };
+            let p = self.book[i].clone();
+            let remaining = p.remaining();
+            let held = self.portfolio.position(p.order.ticker).quantity();
+            let reduces = match p.order.side {
+                Side::Buy => held < -DUST,
+                Side::Sell => held > DUST,
+            };
+            if !reduces {
+                done_ids.push(ex.id);
+                self.result
+                    .unfilled
+                    .push(unfilled(&p, t, UnfilledReason::ReduceOnly));
+                continue;
+            }
+            let max_reduce = held.abs();
+            let clamped = remaining > max_reduce + DUST;
+            let target_qty = remaining.min(max_reduce);
+            let capacity = config
+                .volume_limit
+                .map_or(f64::INFINITY, |f| f * bar.volume() as f64);
+            let quantity = target_qty.min(capacity);
+            if quantity <= DUST {
+                continue;
+            }
+            let complete_target = quantity >= target_qty - DUST;
+            let complete_order = quantity >= remaining - DUST;
+            match self.execute(&p, quantity, raw, slip, t) {
+                Ok((fill, short)) => {
+                    self.book[i].record_fill(fill.quantity);
+                    if let Some(group) = p.oco {
+                        filled_groups.push(group);
+                    }
+                    let p_after = self.book[i].clone();
+                    if let Some(reason) = short {
+                        done_ids.push(ex.id);
+                        self.result.unfilled.push(unfilled(&p_after, t, reason));
+                    } else if complete_order {
+                        done_ids.push(ex.id);
+                    } else if clamped && complete_target {
+                        done_ids.push(ex.id);
+                        self.result.unfilled.push(unfilled(
+                            &p_after,
+                            t,
+                            UnfilledReason::ReduceOnly,
+                        ));
+                    }
+                    self.result.fills.push(fill);
+                }
+                Err(reason) => {
+                    done_ids.push(ex.id);
+                    self.result.unfilled.push(unfilled(&p, t, reason));
+                }
+            }
+        }
+        if !filled_groups.is_empty() {
+            for p in &self.book {
+                if !done_ids.contains(&p.id) && p.oco.is_some_and(|g| filled_groups.contains(&g)) {
+                    done_ids.push(p.id);
+                    self.result
+                        .unfilled
+                        .push(unfilled(p, t, UnfilledReason::BracketSibling));
+                }
+            }
+        }
+        if !done_ids.is_empty() {
+            self.book.retain(|p| !done_ids.contains(&p.id));
+        }
     }
 
     /// Fills `quantity` of an order at `raw` (before slippage), if cash,
@@ -2499,8 +2908,8 @@ mod tests {
         assert_eq!(
             reasons,
             vec![
-                UnfilledReason::InsufficientPosition,
-                UnfilledReason::InsufficientFunds
+                UnfilledReason::InsufficientFunds,
+                UnfilledReason::InsufficientPosition
             ]
         );
         assert!(r.fills.is_empty());
@@ -4143,5 +4552,523 @@ mod tests {
             .unwrap();
         assert!(skipped.fills.len() > 4, "test data must trade");
         assert_eq!(skipped, full);
+    }
+
+    // --- v0.5.0 execution, fill realism, carry, excess metrics & intrabar ---
+
+    #[test]
+    fn reduce_only_cancels_second_same_bar_exit_on_margin() {
+        use crate::backtest::config::Margin;
+        let rule = FnPay(|ctx: &mut Ctx| {
+            let day = ctx.timestamp() / DAY;
+            if day == 0 {
+                let entry = Order::market(ctx.ticker(), Side::Buy, 10.0);
+                ctx.submit_bracket(Bracket {
+                    entry,
+                    take_profit: Some(OrderKind::Limit { price: 105.0 }),
+                    stop_loss: Some(OrderKind::Stop { trigger: 95.0 }),
+                });
+            } else if day == 1 {
+                // Separate non-bracket reduce_only limit exit at 105 on the same bar as TP.
+                let exit = Order::new(
+                    ctx.ticker(),
+                    Side::Sell,
+                    OrderKind::Limit { price: 105.0 },
+                    10.0,
+                )
+                .with_reduce_only(true);
+                ctx.submit(exit);
+            }
+            pass()
+        });
+        let bars = vec![
+            flat(0, 100.0),
+            flat(1, 100.0),
+            test_bar(2 * DAY, 100.0, 106.0, 99.0, 104.0),
+            flat(3, 104.0),
+        ];
+        let cfg = config(vec!["A"]).with_margin(Margin::reg_t());
+        let r = engine(cfg, rule, vec![("A", bars)]).run().unwrap();
+        // Entry filled on day 1, first exit filled on day 2, second exit rejected ReduceOnly.
+        assert_eq!(r.fills.len(), 2);
+        assert_eq!(r.portfolio.position(TickerId(0)).quantity(), 0.0);
+        assert!(
+            r.unfilled
+                .iter()
+                .any(|u| u.reason == UnfilledReason::ReduceOnly),
+            "second same-bar exit must leave as ReduceOnly, not flip short: {:?}",
+            r.unfilled
+        );
+    }
+
+    #[test]
+    fn reduce_only_clamps_across_volume_limit_partial_fills() {
+        use crate::backtest::config::Margin;
+        // test_bar volume = 1000; volume_limit 0.04 => 40 shares per bar.
+        let rule = FnPay(|ctx: &mut Ctx| {
+            let day = ctx.timestamp() / DAY;
+            if day == 0 {
+                ctx.buy(100.0);
+            } else if day == 3 {
+                // Position is 100 shares (filled 40 on day 1, 40 on day 2, 20 on day 3).
+                // Submit two reduce_only sells: one for 100 and one for 30.
+                ctx.submit(Order::market(ctx.ticker(), Side::Sell, 100.0).with_reduce_only(true));
+                ctx.submit(Order::market(ctx.ticker(), Side::Sell, 30.0).with_reduce_only(true));
+            }
+            pass()
+        });
+        let bars: Vec<Bar> = (0..8).map(|d| flat(d, 10.0)).collect();
+        let cfg = config(vec!["A"])
+            .with_margin(Margin::reg_t())
+            .with_volume_limit(0.04);
+        let r = engine(cfg, rule, vec![("A", bars)]).run().unwrap();
+        // Position must end flat (0), never flipping short.
+        assert_eq!(r.portfolio.position(TickerId(0)).quantity(), 0.0);
+        let total_sold: f64 = r
+            .fills
+            .iter()
+            .filter(|f| f.side == Side::Sell)
+            .map(|f| f.quantity)
+            .sum();
+        assert!((total_sold - 100.0).abs() < 1e-9);
+        assert!(
+            r.unfilled
+                .iter()
+                .any(|u| u.reason == UnfilledReason::ReduceOnly),
+            "excess reduce_only quantity must leave as ReduceOnly: {:?}",
+            r.unfilled
+        );
+    }
+
+    #[test]
+    fn gap_open_tp_beats_intrabar_stop() {
+        let rule = FnPay(|ctx: &mut Ctx| {
+            if ctx.timestamp() / DAY == 0 {
+                ctx.submit_bracket(Bracket {
+                    entry: Order::market(ctx.ticker(), Side::Buy, 10.0),
+                    take_profit: Some(OrderKind::Limit { price: 110.0 }),
+                    stop_loss: Some(OrderKind::Stop { trigger: 95.0 }),
+                });
+            }
+            pass()
+        });
+        let bars = vec![
+            flat(0, 100.0),
+            flat(1, 100.0),
+            // Opens at 112 (above TP 110), then crashes to 90 (below stop 95).
+            test_bar(2 * DAY, 112.0, 113.0, 90.0, 92.0),
+            flat(3, 92.0),
+        ];
+        let r = engine(config(vec!["A"]), rule, vec![("A", bars)])
+            .run()
+            .unwrap();
+        assert_eq!(r.fills.len(), 2);
+        // TP filled at the gap open (112), stop was cancelled as BracketSibling.
+        assert!((r.fills[1].price - 112.0).abs() < 1e-9);
+        assert!(
+            r.unfilled
+                .iter()
+                .any(|u| u.reason == UnfilledReason::BracketSibling)
+        );
+    }
+
+    #[test]
+    fn intrabar_tp_cannot_fund_open_buy() {
+        // Start with 1000 cash. Buy 10 shares of A at 100 (0 cash left).
+        // On day 2, A has an intrabar TP limit sell at 105 (open 100, high 106),
+        // and B has a market buy at open for 1000.
+        // Market buy at open (class 1) runs BEFORE intrabar TP sell (class 3),
+        // so B cannot use afternoon proceeds from A.
+        let rule = FnPay(|ctx: &mut Ctx| {
+            let day = ctx.timestamp() / DAY;
+            match (ctx.ticker_name(), day) {
+                ("A", 0) => {
+                    ctx.submit_bracket(Bracket {
+                        entry: Order::market(ctx.ticker(), Side::Buy, 10.0),
+                        take_profit: Some(OrderKind::Limit { price: 105.0 }),
+                        stop_loss: None,
+                    });
+                }
+                ("B", 1) => {
+                    ctx.buy(10.0);
+                }
+                _ => {}
+            }
+            pass()
+        });
+        let a = vec![
+            flat(0, 100.0),
+            flat(1, 100.0),
+            test_bar(2 * DAY, 100.0, 106.0, 99.0, 105.0),
+        ];
+        let b = vec![flat(0, 100.0), flat(1, 100.0), flat(2, 100.0)];
+        let cfg = config(vec!["A", "B"]).with_cash(1_000.0);
+        let r = engine(cfg, rule, vec![("A", a), ("B", b)]).run().unwrap();
+        assert!(
+            r.unfilled
+                .iter()
+                .any(|u| u.order.ticker == TickerId(1)
+                    && u.reason == UnfilledReason::InsufficientFunds),
+            "open buy on B must be rejected before intrabar TP on A fills: {:?}",
+            r.unfilled
+        );
+        assert_eq!(r.portfolio.position(TickerId(1)).quantity(), 0.0);
+    }
+
+    #[test]
+    fn short_cover_frees_margin_for_new_short() {
+        use crate::backtest::config::Margin;
+        // Start with 1000 cash, Reg T initial=0.5 (max gross exposure 2000).
+        // Day 0: short 19 shares of A at 100 (exposure 1900).
+        // Day 1: submit market buy to cover A (reduces_position=true -> class 0)
+        //        and market sell to short 19 shares of B (reduces_position=false -> class 1).
+        // Covering A frees margin so shorting B succeeds!
+        let rule = FnPay(|ctx: &mut Ctx| {
+            let day = ctx.timestamp() / DAY;
+            match (ctx.ticker_name(), day) {
+                ("A", 0) => _ = ctx.sell(19.0),
+                ("B", 1) => _ = ctx.sell(19.0), // submitted first in ticker order if B listed first
+                ("A", 1) => _ = ctx.buy(19.0),
+                _ => {}
+            }
+            pass()
+        });
+        let a = vec![flat(0, 100.0), flat(1, 100.0), flat(2, 100.0)];
+        let b = vec![flat(0, 100.0), flat(1, 100.0), flat(2, 100.0)];
+        // List B before A so B's short sell has a lower book index than A's cover buy.
+        let cfg = config(vec!["B", "A"])
+            .with_cash(1_000.0)
+            .with_margin(Margin::reg_t());
+        let r = engine(cfg, rule, vec![("B", b), ("A", a)]).run().unwrap();
+        assert!(
+            r.unfilled.is_empty(),
+            "unexpected unfilled: {:?}",
+            r.unfilled
+        );
+        assert_eq!(r.portfolio.position(TickerId(1)).quantity(), 0.0);
+        assert_eq!(r.portfolio.position(TickerId(0)).quantity(), -19.0);
+    }
+
+    #[test]
+    fn bracket_stop_triggers_on_entry_bar_market_and_limit() {
+        // Case 1: Market entry at open=100, low=94 breaches stop=95 on the entry bar.
+        let market_rule = FnPay(|ctx: &mut Ctx| {
+            if ctx.timestamp() / DAY == 0 {
+                ctx.submit_bracket(Bracket {
+                    entry: Order::market(ctx.ticker(), Side::Buy, 10.0),
+                    take_profit: Some(OrderKind::Limit { price: 110.0 }),
+                    stop_loss: Some(OrderKind::Stop { trigger: 95.0 }),
+                });
+            }
+            pass()
+        });
+        let bars_m = vec![
+            flat(0, 100.0),
+            test_bar(DAY, 100.0, 102.0, 94.0, 98.0),
+            flat(2, 105.0),
+        ];
+        let r_m = engine(config(vec!["A"]), market_rule, vec![("A", bars_m)])
+            .run()
+            .unwrap();
+        assert_eq!(r_m.fills.len(), 2);
+        assert_eq!(r_m.fills[0].timestamp, DAY);
+        assert_eq!(r_m.fills[1].timestamp, DAY);
+        assert!((r_m.fills[1].price - 95.0).abs() < 1e-9);
+        assert_eq!(r_m.portfolio.position(TickerId(0)).quantity(), 0.0);
+
+        // Case 2: Limit entry at 99 (open=100, low=94), stop=95 breaches on entry bar.
+        let limit_rule = FnPay(|ctx: &mut Ctx| {
+            if ctx.timestamp() / DAY == 0 {
+                ctx.submit_bracket(Bracket {
+                    entry: Order::new(
+                        ctx.ticker(),
+                        Side::Buy,
+                        OrderKind::Limit { price: 99.0 },
+                        10.0,
+                    ),
+                    take_profit: Some(OrderKind::Limit { price: 110.0 }),
+                    stop_loss: Some(OrderKind::Stop { trigger: 95.0 }),
+                });
+            }
+            pass()
+        });
+        let bars_l = vec![
+            flat(0, 100.0),
+            test_bar(DAY, 100.0, 102.0, 94.0, 98.0),
+            flat(2, 105.0),
+        ];
+        let r_l = engine(config(vec!["A"]), limit_rule, vec![("A", bars_l)])
+            .run()
+            .unwrap();
+        assert_eq!(r_l.fills.len(), 2);
+        assert_eq!(r_l.fills[0].timestamp, DAY);
+        assert!((r_l.fills[0].price - 99.0).abs() < 1e-9);
+        assert_eq!(r_l.fills[1].timestamp, DAY);
+        assert!((r_l.fills[1].price - 95.0).abs() < 1e-9);
+        assert_eq!(r_l.portfolio.position(TickerId(0)).quantity(), 0.0);
+    }
+
+    #[test]
+    fn bracket_tp_skipped_on_limit_entry_bar() {
+        // Limit buy at 99 on a bar with open=100, high=106, low=98, close=105.
+        // Path is ambiguous (high could have occurred before low), so TP at 104
+        // must NOT fill on the entry bar; it waits until day 2.
+        let rule = FnPay(|ctx: &mut Ctx| {
+            if ctx.timestamp() / DAY == 0 {
+                ctx.submit_bracket(Bracket {
+                    entry: Order::new(
+                        ctx.ticker(),
+                        Side::Buy,
+                        OrderKind::Limit { price: 99.0 },
+                        10.0,
+                    ),
+                    take_profit: Some(OrderKind::Limit { price: 104.0 }),
+                    stop_loss: Some(OrderKind::Stop { trigger: 95.0 }),
+                });
+            }
+            pass()
+        });
+        let bars = vec![
+            flat(0, 100.0),
+            test_bar(DAY, 100.0, 106.0, 98.0, 105.0),
+            test_bar(2 * DAY, 103.0, 105.0, 102.0, 104.5),
+        ];
+        let r = engine(config(vec!["A"]), rule, vec![("A", bars)])
+            .run()
+            .unwrap();
+        assert_eq!(r.fills.len(), 2);
+        assert_eq!(r.fills[0].timestamp, DAY);
+        assert_eq!(r.fills[1].timestamp, 2 * DAY);
+        assert!((r.fills[1].price - 104.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn limit_penetration_rejects_bare_touch() {
+        let rule = FnPay(|ctx: &mut Ctx| {
+            if ctx.timestamp() / DAY == 0 {
+                ctx.submit(Order::new(
+                    ctx.ticker(),
+                    Side::Buy,
+                    OrderKind::Limit { price: 100.0 },
+                    10.0,
+                ));
+            }
+            pass()
+        });
+        let bars = vec![
+            flat(0, 102.0),
+            // Bare touch at 100.0 (low=100.0): rejected when penetration=0.005 (needs <= 99.5).
+            test_bar(DAY, 102.0, 103.0, 100.0, 101.0),
+            // Penetrates to 99.4 <= 99.5: fills at limit price 100.0.
+            test_bar(2 * DAY, 101.0, 102.0, 99.4, 101.0),
+        ];
+        let cfg = config(vec!["A"]).with_limit_penetration(0.005);
+        let r = engine(cfg, rule, vec![("A", bars)]).run().unwrap();
+        assert_eq!(r.fills.len(), 1);
+        assert_eq!(r.fills[0].timestamp, 2 * DAY);
+        assert!((r.fills[0].price - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn gap_through_limit_applies_slippage() {
+        let rule = FnPay(|ctx: &mut Ctx| {
+            if ctx.timestamp() / DAY == 0 {
+                ctx.submit(Order::new(
+                    ctx.ticker(),
+                    Side::Buy,
+                    OrderKind::Limit { price: 100.0 },
+                    10.0,
+                ));
+            }
+            pass()
+        });
+        let bars = vec![
+            flat(0, 102.0),
+            // Gaps open to 90.0 <= 100.0: marketable at open, slips by 1% -> 90.9.
+            test_bar(DAY, 90.0, 95.0, 89.0, 94.0),
+        ];
+        let cfg = config(vec!["A"]).with_slippage(0.01);
+        let r = engine(cfg, rule, vec![("A", bars)]).run().unwrap();
+        assert_eq!(r.fills.len(), 1);
+        assert!((r.fills[0].price - 90.9).abs() < 1e-9);
+    }
+
+    #[test]
+    fn stop_limit_slips_and_rests_if_slip_breaches_limit() {
+        // Sell StopLimit: trigger=95, limit=94.5. Slippage=1% -> slipped trigger = 94.05 < 94.5!
+        // Must NOT fill on day 1; sets triggered=Some(94.5) and rests as limit for day 2.
+        let rule = FnPay(|ctx: &mut Ctx| {
+            let day = ctx.timestamp() / DAY;
+            if day == 0 {
+                ctx.buy(10.0);
+            } else if day == 1 {
+                ctx.submit(Order::new(
+                    ctx.ticker(),
+                    Side::Sell,
+                    OrderKind::StopLimit {
+                        trigger: 95.0,
+                        price: 94.5,
+                    },
+                    10.0,
+                ));
+            }
+            pass()
+        });
+        let bars = vec![
+            flat(0, 100.0),
+            flat(1, 100.0),
+            // Day 2: triggers stop at 95, slipped = 94.05 < 94.5 -> rests as limit at 94.5.
+            test_bar(2 * DAY, 99.0, 99.5, 93.0, 93.5),
+            // Day 3: bounces to 95.0 -> fills resting sell limit at 94.5 (passive, no slip).
+            test_bar(3 * DAY, 93.5, 95.0, 93.0, 94.8),
+        ];
+        let cfg = config(vec!["A"]).with_slippage(0.01);
+        let r = engine(cfg, rule, vec![("A", bars)]).run().unwrap();
+        assert_eq!(r.fills.len(), 2);
+        assert_eq!(r.fills[1].timestamp, 3 * DAY);
+        assert!((r.fills[1].price - 94.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn carry_excludes_spot_short_proceeds_and_ignores_derivatives() {
+        use crate::backtest::config::Margin;
+        // Case 1 (Spot): equity=100, buy 150 of L, short 50 of S => cash = 0,
+        // spot_short_mv = 50, interest_base = 0 - 50 = -50.
+        // Over 1 year at 10% interest_rate, interest charged = 5.0!
+        let spot_rule = FnPay(|ctx: &mut Ctx| {
+            if ctx.timestamp() / DAY == 0 {
+                match ctx.ticker_name() {
+                    "L" => _ = ctx.buy(15.0), // 150
+                    "S" => _ = ctx.sell(5.0), // 50 short
+                    _ => {}
+                }
+            }
+            pass()
+        });
+        let l_bars = vec![flat(0, 10.0), flat(1, 10.0), flat(366, 10.0)];
+        let s_bars = vec![flat(0, 10.0), flat(1, 10.0), flat(366, 10.0)];
+        let margin = Margin::reg_t().with_interest_rate(0.10);
+        let cfg = config(vec!["L", "S"]).with_cash(100.0).with_margin(margin);
+        let r = engine(cfg, spot_rule, vec![("L", l_bars), ("S", s_bars)])
+            .run()
+            .unwrap();
+        // Interest accrued between day 1 and day 366 (365 days): 50 * 0.10 * 365 / 365.25.
+        let expected_interest = 50.0 * 0.10 * (365.0 / 365.25);
+        assert!(
+            (r.portfolio.cash() + expected_interest).abs() < 1e-6,
+            "expected cash ≈ -{expected_interest}, got {}",
+            r.portfolio.cash()
+        );
+
+        // Case 2 (Derivative): shorting a future does NOT add sale proceeds to cash,
+        // so interest_base stays equal to cash (100 > 0) and 0 margin interest is charged.
+        #[cfg(feature = "futures")]
+        {
+            use crate::backtest::instrument::{Future, Instrument, MarginRate};
+            let fut = Instrument::Future(Future {
+                multiplier: 1.0,
+                initial: MarginRate::PerContract(10.0),
+                maintenance: MarginRate::PerContract(5.0),
+            });
+            let fut_rule = FnPay(|ctx: &mut Ctx| {
+                if ctx.timestamp() / DAY == 0 {
+                    ctx.sell(5.0);
+                }
+                pass()
+            });
+            let f_bars = vec![flat(0, 10.0), flat(1, 10.0), flat(366, 10.0)];
+            let cfg_f = config(vec!["F"])
+                .with_cash(100.0)
+                .with_margin(margin)
+                .with_instrument("F", fut);
+            let r_f = engine(cfg_f, fut_rule, vec![("F", f_bars)]).run().unwrap();
+            assert!(
+                (r_f.portfolio.cash() - 100.0).abs() < 1e-9,
+                "derivative short must not trigger spot-short margin interest, cash = {}",
+                r_f.portfolio.cash()
+            );
+        }
+    }
+
+    #[test]
+    fn idle_cash_earning_variable_rate_has_zero_excess_sharpe() {
+        use crate::metrics::Metrics;
+        // 100% idle cash earning a time-varying ^IRX rate across weekdays & 3-day weekends.
+        let mut a_bars = Vec::new();
+        let mut irx_bars = Vec::new();
+        let mut day = 0_i64;
+        for step in 0..120 {
+            // Simulate trading calendar: 5 weekdays then skip 2 weekend days.
+            if step > 0 && step % 5 == 0 {
+                day += 3;
+            } else if step > 0 {
+                day += 1;
+            }
+            a_bars.push(flat(day, 100.0));
+            // Variable rate from 2.0% to 5.5%.
+            let rate_pct = 2.0 + 3.5 * ((step as f64) / 120.0);
+            irx_bars.push(flat(day, rate_pct));
+        }
+        let cfg = config(vec!["A"]).with_cash_rate(Rate::series("^IRX", 0.0, 0.0));
+        let r = engine(
+            cfg,
+            FnPay(|_: &mut Ctx| pass()),
+            vec![("A", a_bars), ("^IRX", irx_bars)],
+        )
+        .run()
+        .unwrap();
+        assert!(r.portfolio.cash() > 10_000.0, "cash must earn interest");
+        let m = Metrics::compute_excess(&r);
+        assert!(m.cagr > 0.01, "nominal CAGR must reflect cash interest");
+        assert_eq!(m.sharpe, 0.0, "idle cash excess Sharpe must be 0");
+        assert_eq!(m.sortino, 0.0, "idle cash excess Sortino must be 0");
+        assert_eq!(m.excess_cagr, 0.0, "idle cash excess CAGR must be 0");
+        assert!(
+            r.excess_returns().iter().all(|&x| x == 0.0),
+            "every idle cash excess return must be 0"
+        );
+    }
+
+    #[test]
+    fn intrabar_fill_resolves_tp_before_stop_on_cash_account() {
+        let rule = FnPay(|ctx: &mut Ctx| {
+            if ctx.timestamp() / DAY == 0 {
+                ctx.submit_bracket(Bracket {
+                    entry: Order::market(ctx.ticker(), Side::Buy, 10.0),
+                    take_profit: Some(OrderKind::Limit { price: 105.0 }),
+                    stop_loss: Some(OrderKind::Stop { trigger: 95.0 }),
+                });
+            }
+            pass()
+        });
+        let daily = vec![
+            flat(0, 100.0),
+            flat(1, 100.0),
+            // Day 2 coarse bar touches BOTH TP (105) and Stop (95).
+            test_bar(2 * DAY, 100.0, 106.0, 94.0, 95.0),
+            flat(3, 95.0),
+        ];
+        // Finer H1 bars on Day 2: hour 1 rallies to 106 (hits TP 105 first),
+        // hour 2 crashes to 94 (hits stop 95 later).
+        let hourly = vec![
+            test_bar(2 * DAY + 3_600, 100.0, 106.0, 99.0, 105.0),
+            test_bar(2 * DAY + 7_200, 105.0, 105.0, 94.0, 95.0),
+        ];
+        // Cash account (no margin): intrabar must STILL resolve TP before stop!
+        let cfg = config(vec!["A"]).with_intrabar(Interval::H1);
+        let mut e = engine(cfg, rule, vec![("A", daily)]);
+        e.add_intrabar_data("A", hourly).unwrap();
+        let r = e.run().unwrap();
+        assert_eq!(r.fills.len(), 2);
+        assert!(
+            (r.fills[1].price - 105.0).abs() < 1e-9,
+            "expected TP fill at 105 via intrabar, got {}",
+            r.fills[1].price
+        );
+        assert!(
+            r.unfilled
+                .iter()
+                .any(|u| u.reason == UnfilledReason::BracketSibling)
+        );
     }
 }

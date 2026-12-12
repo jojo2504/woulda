@@ -349,9 +349,17 @@ impl<'a> Ctx<'a> {
         self.cancel_all();
         let quantity = self.portfolio.position(self.ticker).quantity();
         if quantity > 0.0 {
-            Some(self.sell(quantity))
+            Some(
+                self.submit(
+                    Order::market(self.ticker, Side::Sell, quantity).with_reduce_only(true),
+                ),
+            )
         } else if quantity < 0.0 {
-            Some(self.buy(-quantity))
+            Some(
+                self.submit(
+                    Order::market(self.ticker, Side::Buy, -quantity).with_reduce_only(true),
+                ),
+            )
         } else {
             None
         }

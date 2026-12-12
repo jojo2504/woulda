@@ -49,12 +49,14 @@ fn result_round_trips() {
             equity: 100_000.0,
             cash: 100_000.0,
             gross_exposure: 0.0,
+            cash_return: 0.0,
         },
         EquityPoint {
             timestamp: 1_609_459_200,
             equity: 110_000.0,
             cash: 90_000.0,
             gross_exposure: 20_000.0,
+            cash_return: 0.0,
         },
     ];
     let trades = vec![Trade {
@@ -89,12 +91,14 @@ fn metrics_round_trip() {
             equity: 100_000.0,
             cash: 100_000.0,
             gross_exposure: 0.0,
+            cash_return: 0.0,
         },
         EquityPoint {
             timestamp: 1_609_459_200,
             equity: 110_000.0,
             cash: 110_000.0,
             gross_exposure: 0.0,
+            cash_return: 0.0,
         },
     ];
     let result = BacktestResult {
