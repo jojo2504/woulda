@@ -313,7 +313,9 @@ fn snap_and_filter<const LEN: i64, const ORIGIN: i64, const USE_OFFSET: bool>(
         return Ok((Vec::new(), Vec::new(), true));
     }
     let max_slot_excl = if window.now <= i64::MAX - LEN {
-        window.end.min(window.now.saturating_sub(LEN).saturating_add(1))
+        window
+            .end
+            .min(window.now.saturating_sub(LEN).saturating_add(1))
     } else {
         window.end
     };
@@ -457,9 +459,7 @@ pub(crate) fn prepare(
         Interval::W1 if offset == 0 => {
             snap_and_filter::<604_800, 345_600, false>(bars, 0, window, lenient)?
         }
-        Interval::W1 => {
-            snap_and_filter::<604_800, 345_600, true>(bars, offset, window, lenient)?
-        }
+        Interval::W1 => snap_and_filter::<604_800, 345_600, true>(bars, offset, window, lenient)?,
     };
 
     if !already_clean {

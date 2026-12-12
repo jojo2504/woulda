@@ -811,9 +811,8 @@ fn simulate<Q: Payable>(
     let all_base_fx = fx_source.iter().all(Option::is_none);
     let aligned = data.iter().all(|bars| bars.len() == timeline.len());
     let has_derivatives = c.instrument.iter().any(|i| i.is_derivative());
-    let has_carry = c.cash_rate != Rate::Fixed(0.0)
-        || c.margin.is_some()
-        || c.margin_rate.is_some();
+    let has_carry =
+        c.cash_rate != Rate::Fixed(0.0) || c.margin.is_some() || c.margin_rate.is_some();
     #[cfg(feature = "crypto")]
     let has_perpetuals = c.instrument.iter().any(|i| i.funding().is_some());
     let first_traded = timeline.partition_point(|&t| t < start);
@@ -1471,9 +1470,7 @@ impl Run<'_> {
             return;
         }
         let side = if held > 0.0 { Side::Sell } else { Side::Buy };
-        let fx = self
-            .fx(k, true)
-            .unwrap_or(pos_before.fx());
+        let fx = self.fx(k, true).unwrap_or(pos_before.fx());
         let (price, fee, penalty) = self.close_terms(k, side, quantity, raw, slip, liquidation, fx);
         let delta = if held > 0.0 { -quantity } else { quantity };
         let id = self.next_id;
@@ -2278,28 +2275,31 @@ impl Run<'_> {
         !self.held(k) && self.pending_counts.get(k).copied().unwrap_or(0) == 0
     }
 
-    /// Enforces [`Config::with_max_positions`] on the slot's new entries,
-    /// once every ticker has decided. Open positions and flat tickers
-    /// waiting from earlier slots keep their places; the entries share the
-    /// rest by priority (higher first, none last), then by
-    /// [`Config::with_entry_tiebreak`]. The orders of the entries left out
-    /// leave the book as [`UnfilledReason::MaxPositions`].
+    /// Orders this slot's new entries by priority (higher first, none last),
+    /// then by [`Config::with_entry_tiebreak`], and enforces
+    /// [`Config::with_max_positions`] when set. Open positions and flat tickers
+    /// waiting from earlier slots keep their places ahead of new entries.
+    /// Kept new entries are placed in the book in their ranked order so cash-
+    /// constrained fills also respect priority rather than alphabetical ticker
+    /// order. Left-out entries leave the book as [`UnfilledReason::MaxPositions`].
     fn cap_entries(&mut self, t: i64, mut entries: Vec<usize>, priority: &[(usize, f64)]) {
-        let Some(max) = self.config.max_positions else {
-            return;
-        };
         // An entry whose orders were all cancelled or invalid takes no place.
         entries.retain(|&k| self.book.iter().any(|p| p.order.ticker.0 == k));
-        let mut waiting: Vec<usize> = self
-            .book
-            .iter()
-            .map(|p| p.order.ticker.0)
-            .filter(|&j| !self.held(j) && !entries.contains(&j))
-            .collect();
-        waiting.sort_unstable();
-        waiting.dedup();
-        let free = max.saturating_sub(self.portfolio.open_positions() + waiting.len());
-        if entries.len() <= free {
+        if entries.is_empty() {
+            return;
+        }
+        let free = self.config.max_positions.map(|max| {
+            let mut waiting: Vec<usize> = self
+                .book
+                .iter()
+                .map(|p| p.order.ticker.0)
+                .filter(|&j| !self.held(j) && !entries.contains(&j))
+                .collect();
+            waiting.sort_unstable();
+            waiting.dedup();
+            max.saturating_sub(self.portfolio.open_positions() + waiting.len())
+        });
+        if entries.len() == 1 && free.is_none_or(|f| f >= 1) {
             return;
         }
         // Last call wins; NaN counts as no priority.
@@ -2328,27 +2328,45 @@ impl Run<'_> {
             };
             by_score.then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2))
         });
-        let out: Vec<usize> = ranked[free..].iter().map(|&(_, _, k)| k).collect();
-        // A left-out ticker was flat with nothing waiting: every order it
-        // has in the book is from this slot.
-        let (gone, kept) = std::mem::take(&mut self.book)
-            .into_iter()
-            .partition(|p| out.contains(&p.order.ticker.0));
-        self.book = kept;
-        for &k in &out {
-            self.pending_counts[k] = 0;
+        let keep_count = free.map_or(ranked.len(), |f| f.min(ranked.len()));
+        if keep_count < ranked.len() {
+            let out: Vec<usize> = ranked[keep_count..].iter().map(|&(_, _, k)| k).collect();
+            // A left-out ticker was flat with nothing waiting: every order it
+            // has in the book is from this slot.
+            let (gone, kept) = std::mem::take(&mut self.book)
+                .into_iter()
+                .partition(|p| out.contains(&p.order.ticker.0));
+            self.book = kept;
+            for &k in &out {
+                self.pending_counts[k] = 0;
+            }
+            for p in gone {
+                self.result
+                    .unfilled
+                    .push(unfilled(&p, t, UnfilledReason::MaxPositions));
+            }
         }
-        for p in gone {
-            self.result
-                .unfilled
-                .push(unfilled(&p, t, UnfilledReason::MaxPositions));
+        if keep_count > 1 {
+            let kept_tickers: Vec<usize> =
+                ranked[..keep_count].iter().map(|&(_, _, k)| k).collect();
+            let (mut entry_orders, mut other_orders): (Vec<Pending>, Vec<Pending>) =
+                std::mem::take(&mut self.book)
+                    .into_iter()
+                    .partition(|p| kept_tickers.contains(&p.order.ticker.0));
+            entry_orders.sort_by_key(|p| {
+                kept_tickers
+                    .iter()
+                    .position(|&k| k == p.order.ticker.0)
+                    .unwrap_or(usize::MAX)
+            });
+            other_orders.extend(entry_orders);
+            self.book = other_orders;
         }
     }
 
-    /// Applies the rules' actions, in order, then the position cap.
+    /// Applies the rules' actions, in order, then entry ordering and the position cap.
     fn apply(&mut self, t: i64, actions: &mut Vec<Action>) {
         let mut spawned: Vec<Spawn> = Vec::new();
-        let capped = self.config.max_positions.is_some();
         // Tickers whose first order on this slot was an entry.
         let mut entries: Vec<usize> = Vec::new();
         let mut priority: Vec<(usize, f64)> = Vec::new();
@@ -2356,22 +2374,20 @@ impl Run<'_> {
             match action {
                 Action::Submit { id, order } => {
                     let k = order.ticker.0;
-                    if capped && !entries.contains(&k) && self.is_entry(k) {
+                    if !entries.contains(&k) && self.is_entry(k) {
                         entries.push(k);
                     }
                     self.book(t, id, order, None, None);
                 }
                 Action::SubmitBracket { id, order, legs } => {
                     let k = order.ticker.0;
-                    if capped && !entries.contains(&k) && self.is_entry(k) {
+                    if !entries.contains(&k) && self.is_entry(k) {
                         entries.push(k);
                     }
                     self.book(t, id, order, Some(*legs), None);
                 }
                 Action::Priority(ticker, score) => {
-                    if capped {
-                        priority.push((ticker.0, score));
-                    }
+                    priority.push((ticker.0, score));
                 }
                 Action::Cancel(id) => {
                     if let Some(i) = self.book.iter().position(|p| p.id == id) {
@@ -2735,11 +2751,9 @@ impl Run<'_> {
             let held = run.portfolio.position(order.ticker).quantity();
             if !is_buy {
                 if qty > held.max(0.0) + DUST {
-                    run.result.unfilled.push(unfilled(
-                        p,
-                        t,
-                        UnfilledReason::InsufficientPosition,
-                    ));
+                    run.result
+                        .unfilled
+                        .push(unfilled(p, t, UnfilledReason::InsufficientPosition));
                     return;
                 }
             } else if notional + fee > run.portfolio.cash() + DUST {
@@ -2750,7 +2764,9 @@ impl Run<'_> {
             }
             let delta = if is_buy { qty } else { -qty };
             track_spot_cash(run, k, held, is_buy, qty, price, fee, t);
-            let now_held = run.portfolio.apply_spot_cash_fill(k, delta, qty, price, fee);
+            let now_held = run
+                .portfolio
+                .apply_spot_cash_fill(k, delta, qty, price, fee);
             if now_held {
                 run.held_bits[k >> 6] |= 1u64 << (k & 63);
             } else {
@@ -2844,9 +2860,8 @@ impl Run<'_> {
         done.clear();
         let mut sorted = true;
         let mut last_class = 0u8;
-        let fast_aligned = matches!(bars, BarsSource::Current)
-            && self.aligned
-            && !self.any_delisted;
+        let fast_aligned =
+            matches!(bars, BarsSource::Current) && self.aligned && !self.any_delisted;
         let n = self.data.len();
         let open_row: &[f64] = if fast_aligned && !self.slot_opens.is_empty() {
             &self.slot_opens[self.slot_idx * n..(self.slot_idx + 1) * n]
@@ -2861,8 +2876,7 @@ impl Run<'_> {
                 && matches!(
                     p.order.time_in_force,
                     TimeInForce::GTC | TimeInForce::IOC | TimeInForce::FOK | TimeInForce::AON
-                )
-            {
+                ) {
                 let open = if !open_row.is_empty() {
                     open_row[k]
                 } else {
@@ -3140,7 +3154,10 @@ impl Run<'_> {
             let Some(i) = self.book.iter().position(|p| p.id == ex.id) else {
                 continue;
             };
-            if self.book[i].oco().is_some_and(|g| filled_groups.contains(&g)) {
+            if self.book[i]
+                .oco()
+                .is_some_and(|g| filled_groups.contains(&g))
+            {
                 continue;
             }
             let k = self.book[i].order.ticker.0;
@@ -3169,10 +3186,14 @@ impl Run<'_> {
             };
             let day = self.day_of(k, t);
             let config = self.config;
-            let attempt =
-                self.book[i].attempt(&synth, t, || day, config.limit_penetration, false, |raw| {
-                    config.slipped(k, side, raw)
-                });
+            let attempt = self.book[i].attempt(
+                &synth,
+                t,
+                || day,
+                config.limit_penetration,
+                false,
+                |raw| config.slipped(k, side, raw),
+            );
             let Attempt::Fill {
                 price: raw, slip, ..
             } = attempt
@@ -3411,7 +3432,8 @@ impl Run<'_> {
         price: f64,
         fx: f64,
     ) -> Result<(), UnfilledReason> {
-        self.allowed_with_cost(order, quantity, price, fx).map(|_| ())
+        self.allowed_with_cost(order, quantity, price, fx)
+            .map(|_| ())
     }
 
     /// Largest quantity up to `quantity` that [`allowed`](Self::allowed)
@@ -4263,6 +4285,35 @@ mod tests {
             _ => None,
         });
         assert_eq!(traded(&r, &names), vec!["A", "B"]);
+    }
+
+    #[test]
+    fn priority_governs_cash_constrained_entry_fills() {
+        let names: Vec<Ticker> = vec!["A", "B", "Z"];
+        // Cash only covers 1 position (1000 / (100 * 10) = 1), even though
+        // max_positions allows 3. Z has the highest priority and must fill
+        // ahead of A and B rather than losing to alphabetical ticker order.
+        let data: Vec<(&str, Vec<Bar>)> = names
+            .iter()
+            .map(|&n| (n, (0..4).map(|d| flat(d, 10.0)).collect()))
+            .collect();
+        let rule = FnPay(|ctx: &mut Ctx| {
+            if ctx.timestamp() == 0 && ctx.portfolio().position(ctx.ticker()).quantity() == 0.0 {
+                ctx.buy(100.0);
+                ctx.set_priority(match ctx.ticker_name() {
+                    "A" => 1.0,
+                    "B" => 2.0,
+                    "Z" => 5.0,
+                    _ => 0.0,
+                });
+            }
+            pass()
+        });
+        let cfg = config(names.clone())
+            .with_cash(1_000.0)
+            .with_max_positions(3);
+        let r = engine(cfg, rule, data).run().unwrap();
+        assert_eq!(traded(&r, &names), vec!["Z"]);
     }
 
     #[test]
@@ -5969,16 +6020,17 @@ mod tests {
 
     #[test]
     fn fast_market_fill_and_block_active_match_general_path_bit_exact() {
-        use crate::indicator::{
-            Indicator, Source, average::Ema, average::Sma, momentum::Rsi,
-        };
+        use crate::indicator::{Indicator, Source, average::Ema, average::Sma, momentum::Rsi};
         use crate::rule::Rule;
 
         // 150 bars crosses two 64-bar blocks plus a 22-bar partial tail block.
         let make_bars = |offset: f64| -> Vec<Bar> {
             (0..150)
                 .map(|d| {
-                    let c = 50.0 + offset + ((d as f64) * 0.23 + offset).sin() * 15.0 + (d as f64) * 0.1;
+                    let c = 50.0
+                        + offset
+                        + ((d as f64) * 0.23 + offset).sin() * 15.0
+                        + (d as f64) * 0.1;
                     let o = c * 0.995;
                     let h = c.max(o) * 1.01;
                     let l = c.min(o) * 0.99;
@@ -6039,14 +6091,22 @@ mod tests {
         let r_fast = engine(
             cfg_fast.clone(),
             rule,
-            vec![("A", bars_a.clone()), ("B", bars_b.clone()), ("C", bars_c.clone())],
+            vec![
+                ("A", bars_a.clone()),
+                ("B", bars_b.clone()),
+                ("C", bars_c.clone()),
+            ],
         )
         .run()
         .unwrap();
         let r_general = engine(
             cfg_general,
             rule,
-            vec![("A", bars_a.clone()), ("B", bars_b.clone()), ("C", bars_c.clone())],
+            vec![
+                ("A", bars_a.clone()),
+                ("B", bars_b.clone()),
+                ("C", bars_c.clone()),
+            ],
         )
         .run()
         .unwrap();
@@ -6064,7 +6124,11 @@ mod tests {
         let mut e_delist_fast = engine(
             cfg_fast.clone(),
             rule,
-            vec![("A", bars_a.clone()), ("B", bars_b.clone()), ("C", bars_c.clone())],
+            vec![
+                ("A", bars_a.clone()),
+                ("B", bars_b.clone()),
+                ("C", bars_c.clone()),
+            ],
         );
         e_delist_fast
             .add_corporate_actions(

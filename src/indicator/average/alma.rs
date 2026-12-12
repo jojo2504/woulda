@@ -108,13 +108,17 @@ impl<I: Indicator<Output = f64>> Indicator for Alma<I> {
             weights.push(w);
             norm += w;
         }
-        window_history(&cached_history(&self.input, series), self.period, |window| {
-            let mut sum = 0.0;
-            for (&w, &v) in weights.iter().zip(window) {
-                sum += w * v;
-            }
-            finite(sum / norm)
-        })
+        window_history(
+            &cached_history(&self.input, series),
+            self.period,
+            |window| {
+                let mut sum = 0.0;
+                for (&w, &v) in weights.iter().zip(window) {
+                    sum += w * v;
+                }
+                finite(sum / norm)
+            },
+        )
     }
 }
 

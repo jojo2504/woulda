@@ -194,8 +194,9 @@ pub enum DataPolicy {
     Lenient,
 }
 
-/// Order of new entries that tie on priority when
-/// [`Config::with_max_positions`] cannot admit them all (see
+/// Order of new entries that tie on priority: which ones
+/// [`Config::with_max_positions`] admits when it cannot admit them all, and
+/// the order in which the kept ones fill (see
 /// [`Ctx::set_priority`](crate::backtest::Ctx::set_priority)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -834,9 +835,10 @@ impl Config {
         self
     }
 
-    /// Sets how entries with the same priority are ordered when
-    /// [`with_max_positions`](Self::with_max_positions) cannot admit them
-    /// all. Defaults to [`EntryTiebreak::Seeded`] with seed 0.
+    /// Sets how new entries with the same priority are ordered, both for
+    /// [`with_max_positions`](Self::with_max_positions) and for the order in
+    /// which a slot's new entries fill. Defaults to [`EntryTiebreak::Seeded`]
+    /// with seed 0.
     pub fn with_entry_tiebreak(mut self, tiebreak: EntryTiebreak) -> Self {
         self.entry_tiebreak = tiebreak;
         self

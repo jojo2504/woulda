@@ -1866,7 +1866,13 @@ mod tests {
             } else {
                 1_000_000.0 + (i as f64) * 1.3 + ((i as f64) * 0.27).sin() * 25.0
             };
-            s.push(test_util::bar(p, p + 2.0, p - 2.0, p, 1_000 + (i as u64) * 7));
+            s.push(test_util::bar(
+                p,
+                p + 2.0,
+                p - 2.0,
+                p,
+                1_000 + (i as u64) * 7,
+            ));
         }
 
         let bb20 = Bollinger::new(20, 2.0);
@@ -1874,9 +1880,18 @@ mod tests {
         for i in 0..s.len() {
             match (h_bb[i], bb20.value(&s[..=i])) {
                 (Some(a), Some(b)) => {
-                    assert!((a.middle - b.middle).abs() <= 1e-6 * b.middle.abs().max(1.0), "bb mid bar {i}");
-                    assert!((a.upper - b.upper).abs() <= 1e-6 * b.upper.abs().max(1.0), "bb up bar {i}");
-                    assert!((a.lower - b.lower).abs() <= 1e-6 * b.lower.abs().max(1.0), "bb lo bar {i}");
+                    assert!(
+                        (a.middle - b.middle).abs() <= 1e-6 * b.middle.abs().max(1.0),
+                        "bb mid bar {i}"
+                    );
+                    assert!(
+                        (a.upper - b.upper).abs() <= 1e-6 * b.upper.abs().max(1.0),
+                        "bb up bar {i}"
+                    );
+                    assert!(
+                        (a.lower - b.lower).abs() <= 1e-6 * b.lower.abs().max(1.0),
+                        "bb lo bar {i}"
+                    );
                 }
                 (a, b) => assert_eq!(a, b, "bb bar {i}"),
             }
@@ -1887,7 +1902,10 @@ mod tests {
         for i in 0..s.len() {
             match (h_sd[i], sd20.value(&s[..=i])) {
                 (Some(a), Some(b)) => {
-                    assert!((a - b).abs() <= 1e-6 * b.abs().max(1.0), "sd bar {i}: {a} != {b}");
+                    assert!(
+                        (a - b).abs() <= 1e-6 * b.abs().max(1.0),
+                        "sd bar {i}: {a} != {b}"
+                    );
                 }
                 (a, b) => assert_eq!(a, b, "sd bar {i}"),
             }
@@ -1898,7 +1916,10 @@ mod tests {
         for i in 0..s.len() {
             match (h_wma[i], wma20.value(&s[..=i])) {
                 (Some(a), Some(b)) => {
-                    assert!((a - b).abs() <= 1e-6 * b.abs().max(1.0), "wma bar {i}: {a} != {b}");
+                    assert!(
+                        (a - b).abs() <= 1e-6 * b.abs().max(1.0),
+                        "wma bar {i}: {a} != {b}"
+                    );
                 }
                 (a, b) => assert_eq!(a, b, "wma bar {i}"),
             }
@@ -1909,7 +1930,10 @@ mod tests {
         for i in (0..s.len()).step_by(17) {
             match (h_hma[i], hma16.value(&s[..=i])) {
                 (Some(a), Some(b)) => {
-                    assert!((a - b).abs() <= 1e-5 * b.abs().max(1.0), "hma bar {i}: {a} != {b}");
+                    assert!(
+                        (a - b).abs() <= 1e-5 * b.abs().max(1.0),
+                        "hma bar {i}: {a} != {b}"
+                    );
                 }
                 (a, b) => assert_eq!(a, b, "hma bar {i}"),
             }

@@ -114,20 +114,34 @@ fn metrics_round_trip() {
 
 #[test]
 fn portfolio_position_flags_round_trip() {
+    use std::ops::ControlFlow;
     use woulda::backtest::{Config, Ctx, Engine};
     use woulda::data::BarData;
     use woulda::rule::Payable;
-    use std::ops::ControlFlow;
 
     struct Raw(i64, f64);
     impl BarData for Raw {
-        fn timestamp(&self) -> i64 { self.0 }
-        fn open(&self) -> f64 { self.1 }
-        fn high(&self) -> f64 { self.1 }
-        fn low(&self) -> f64 { self.1 }
-        fn close(&self) -> f64 { self.1 }
-        fn adjclose(&self) -> f64 { self.1 }
-        fn volume(&self) -> u64 { 1_000 }
+        fn timestamp(&self) -> i64 {
+            self.0
+        }
+        fn open(&self) -> f64 {
+            self.1
+        }
+        fn high(&self) -> f64 {
+            self.1
+        }
+        fn low(&self) -> f64 {
+            self.1
+        }
+        fn close(&self) -> f64 {
+            self.1
+        }
+        fn adjclose(&self) -> f64 {
+            self.1
+        }
+        fn volume(&self) -> u64 {
+            1_000
+        }
     }
     struct BuyOnce;
     impl Payable for BuyOnce {
@@ -153,7 +167,9 @@ fn portfolio_position_flags_round_trip() {
     )
     .unwrap();
     let res = eng.run().unwrap();
-    let pos = res.portfolio.position(serde_json::from_str::<TickerId>("0").unwrap());
+    let pos = res
+        .portfolio
+        .position(serde_json::from_str::<TickerId>("0").unwrap());
     assert_eq!(pos.last_price(), Some(110.0));
     assert_eq!(pos.last_update(), Some(start + 2 * 86_400));
 

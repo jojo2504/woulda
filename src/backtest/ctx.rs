@@ -380,16 +380,20 @@ impl<'a> Ctx<'a> {
     }
 
     /// Ranks the current ticker's entry on this slot against the other
-    /// tickers' when [`Config::with_max_positions`](crate::backtest::Config::with_max_positions)
-    /// cannot admit every new entry: higher goes first, e.g. a momentum
-    /// score or a signal strength. Entries without a priority (or with a
-    /// NaN one) go after every entry with one; equal priorities are ordered
-    /// by [`Config::with_entry_tiebreak`](crate::backtest::Config::with_entry_tiebreak).
+    /// tickers' new entries: higher goes first, e.g. a momentum score or a
+    /// signal strength. The ranking decides which entries
+    /// [`Config::with_max_positions`](crate::backtest::Config::with_max_positions)
+    /// admits when it cannot admit them all, and, with or without a cap, the
+    /// order in which the kept entries fill, so the best-ranked entries get
+    /// the cash first when it cannot cover them all. Entries without a
+    /// priority (or with a NaN one) go after every entry with one; equal
+    /// priorities are ordered by
+    /// [`Config::with_entry_tiebreak`](crate::backtest::Config::with_entry_tiebreak).
     ///
     /// Can be called before or after submitting; the last call on a slot
-    /// wins. Withdrawn with this rule's orders if it fails. No effect
-    /// without a cap, or on a ticker already held or with an order waiting
-    /// from an earlier slot, which is never limited.
+    /// wins. Withdrawn with this rule's orders if it fails. No effect on a
+    /// ticker already held or with an order waiting from an earlier slot,
+    /// which is neither ranked nor limited.
     pub fn set_priority(&mut self, score: f64) {
         self.actions.push(Action::Priority(self.ticker, score));
     }

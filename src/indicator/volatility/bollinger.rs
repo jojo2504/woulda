@@ -93,14 +93,18 @@ impl<I: Indicator<Output = f64>> Indicator for Bollinger<I> {
     // Rolling O(n) pass for period > 8; exact per-window pass for small periods.
     fn history(&self, series: &Series<'_>) -> Vec<Option<Bands>> {
         let k = self.k;
-        rolling_mean_and_std_history(&cached_history(&self.input, series), self.period, |middle, sd| {
-            let width = k * sd;
-            Some(Bands {
-                upper: finite(middle + width)?,
-                middle,
-                lower: finite(middle - width)?,
-            })
-        })
+        rolling_mean_and_std_history(
+            &cached_history(&self.input, series),
+            self.period,
+            |middle, sd| {
+                let width = k * sd;
+                Some(Bands {
+                    upper: finite(middle + width)?,
+                    middle,
+                    lower: finite(middle - width)?,
+                })
+            },
+        )
     }
 }
 
