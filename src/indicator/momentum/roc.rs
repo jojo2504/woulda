@@ -2,7 +2,7 @@
 
 use crate::backtest::config::Ticker;
 use crate::data::Bar;
-use crate::indicator::{Indicator, Source, finite, window_history};
+use crate::indicator::{Indicator, Source, finite};
 use crate::indicator::{Series, cached_history};
 
 /// Rate of change in percent: `100 * (x_now - x_then) / x_then`, where
@@ -75,11 +75,34 @@ impl<I: Indicator<Output = f64>> Indicator for Roc<I> {
         self.of_window(&self.input.tail(series, self.period + 1)?)
     }
 
-    // One pass over the input's history, instead of one input history per bar.
+    // Direct O(n) pass over the input's history without intermediate buffers.
+    // Note: matches `window_history(..., period + 1, ...)` semantics: any gap
+    // inside `i - period ..= i` makes bar `i` `None`.
     fn history(&self, series: &Series<'_>) -> Vec<Option<f64>> {
-        window_history(&cached_history(&self.input, series), self.period + 1, |w| {
-            self.of_window(w)
-        })
+        let input = cached_history(&self.input, series);
+        let n = input.len();
+        let p = self.period;
+        let mut out = Vec::with_capacity(n);
+        let mut run = 0usize;
+        for i in 0..n {
+            if let Some(now) = input[i] {
+                run += 1;
+                if run > p {
+                    let then = input[i - p].unwrap_or(0.0);
+                    out.push(if then == 0.0 {
+                        None
+                    } else {
+                        finite(100.0 * (now - then) / then)
+                    });
+                } else {
+                    out.push(None);
+                }
+            } else {
+                run = 0;
+                out.push(None);
+            }
+        }
+        out
     }
 }
 

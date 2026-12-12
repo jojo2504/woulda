@@ -1,7 +1,7 @@
 //! Commodity channel index.
 
 use crate::data::Bar;
-use crate::indicator::{Indicator, Source, finite, last_n, mean};
+use crate::indicator::{Indicator, Series, Source, finite, last_n, mean};
 
 /// Commodity channel index on the typical price `(high + low + close) / 3`:
 /// `(tp - m) / (0.015 * md)`, where `tp` is the last typical price, `m` is
@@ -45,14 +45,46 @@ impl Indicator for Cci {
     fn value(&self, series: &[Bar]) -> Option<f64> {
         let window = last_n(series, self.period)?;
         let tp = Source::Typical.values(window);
-        let m = mean(&tp)?;
-        let abs_dev: Vec<f64> = tp.iter().map(|v| (v - m).abs()).collect();
-        let md = mean(&abs_dev)?;
-        if md == 0.0 {
-            return Some(0.0);
-        }
-        finite((*tp.last()? - m) / (0.015 * md))
+        cci_of_window(&tp)
     }
+
+    /// Precomputes typical prices once, eliminating 2 Vec allocations per bar.
+    fn history(&self, series: &Series<'_>) -> Vec<Option<f64>> {
+        let n = series.len();
+        let p = self.period;
+        if n < p {
+            return vec![None; n];
+        }
+        let tp = Source::Typical.values(series);
+        let mut out = Vec::with_capacity(n);
+        out.resize(p - 1, None);
+        for i in (p - 1)..n {
+            out.push(cci_of_window(&tp[i + 1 - p..=i]));
+        }
+        out
+    }
+}
+
+#[inline]
+fn cci_of_window(tp: &[f64]) -> Option<f64> {
+    let m = mean(tp)?;
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
+    let mut chunks = tp.chunks_exact(4);
+    for c in &mut chunks {
+        s0 += (c[0] - m).abs();
+        s1 += (c[1] - m).abs();
+        s2 += (c[2] - m).abs();
+        s3 += (c[3] - m).abs();
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    for &v in chunks.remainder() {
+        sum += (v - m).abs();
+    }
+    let md = finite(sum / tp.len() as f64)?;
+    if md == 0.0 {
+        return Some(0.0);
+    }
+    finite((*tp.last()? - m) / (0.015 * md))
 }
 
 #[cfg(test)]

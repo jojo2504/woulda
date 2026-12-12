@@ -1,8 +1,8 @@
 //! Average true range.
 
-use crate::data::Bar;
+use crate::data::{Bar, BarData};
 use crate::indicator::Series;
-use crate::indicator::{Indicator, finite, pad, tail_of, true_ranges, wilder_series};
+use crate::indicator::{Indicator, finite, tail_of};
 
 /// Average true range: Wilder smoothing of the true range.
 ///
@@ -49,12 +49,49 @@ impl Indicator for Atr {
         tail_of(&self.history(&Series::new(series)), n)
     }
 
-    // Wilder smoothing depends on the whole history: compute every bar in one pass.
-    // `true_ranges` turns bad highs, lows and closes into NaN, which poisons
-    // every later average.
+    // Wilder smoothing depends on the whole history: compute every bar in one
+    // fused streaming pass with zero intermediate allocations.
     fn history(&self, series: &Series<'_>) -> Vec<Option<f64>> {
-        let atr = wilder_series(&true_ranges(series), self.period);
-        pad(series.len(), atr.into_iter().map(finite))
+        let len = series.len();
+        let p = self.period;
+        if len < p {
+            return vec![None; len];
+        }
+        let mut out = Vec::with_capacity(len);
+        out.resize(p - 1, None);
+        let b0 = &series[0];
+        let mut sum = if b0.high().is_finite() && b0.low().is_finite() {
+            b0.high() - b0.low()
+        } else {
+            f64::NAN
+        };
+        let mut prev_c = b0.close();
+        for b in &series[1..p] {
+            let (h, l) = (b.high(), b.low());
+            let tr = if h.is_finite() && l.is_finite() && prev_c.is_finite() {
+                (h - l).max((h - prev_c).abs()).max((l - prev_c).abs())
+            } else {
+                f64::NAN
+            };
+            sum += tr;
+            prev_c = b.close();
+        }
+        let alpha = 1.0 / p as f64;
+        let b1 = 1.0 - alpha;
+        let mut atr = sum * alpha;
+        out.push(finite(atr));
+        for b in &series[p..] {
+            let (h, l) = (b.high(), b.low());
+            let tr = if h.is_finite() && l.is_finite() && prev_c.is_finite() {
+                (h - l).max((h - prev_c).abs()).max((l - prev_c).abs())
+            } else {
+                f64::NAN
+            };
+            atr = b1 * atr + alpha * tr;
+            out.push(finite(atr));
+            prev_c = b.close();
+        }
+        out
     }
 }
 

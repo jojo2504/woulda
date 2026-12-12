@@ -1,7 +1,9 @@
 //! Williams %R.
 
+use std::collections::VecDeque;
+
 use crate::data::{Bar, BarData};
-use crate::indicator::{Indicator, finite, last_n};
+use crate::indicator::{Indicator, Series, finite, last_n};
 
 /// Williams %R: `-100 * (HH - close) / (HH - LL)` over the last `period`
 /// bars (current included), where HH and LL are the highest high and the
@@ -63,6 +65,57 @@ impl Indicator for WilliamsR {
             -100.0 * (high - close) / (high - low)
         };
         finite(r)
+    }
+
+    /// O(n) single pass via two monotonic deques (bit-exact with `value`).
+    fn history(&self, series: &Series<'_>) -> Vec<Option<f64>> {
+        let n = series.len();
+        let p = self.period;
+        if n < p {
+            return vec![None; n];
+        }
+        let mut out = Vec::with_capacity(n);
+        let mut hi_q: VecDeque<(usize, f64)> = VecDeque::with_capacity(p);
+        let mut lo_q: VecDeque<(usize, f64)> = VecDeque::with_capacity(p);
+        let mut good_run = 0usize;
+        for (i, b) in series.iter().enumerate() {
+            let (h, l, c) = (b.high(), b.low(), b.close());
+            if h.is_finite() && l.is_finite() && c.is_finite() {
+                while hi_q.back().is_some_and(|&(_, v)| v <= h) {
+                    hi_q.pop_back();
+                }
+                hi_q.push_back((i, h));
+                while lo_q.back().is_some_and(|&(_, v)| v >= l) {
+                    lo_q.pop_back();
+                }
+                lo_q.push_back((i, l));
+                good_run += 1;
+            } else {
+                hi_q.clear();
+                lo_q.clear();
+                good_run = 0;
+            }
+            let start = (i + 1).saturating_sub(p);
+            while hi_q.front().is_some_and(|&(j, _)| j < start) {
+                hi_q.pop_front();
+            }
+            while lo_q.front().is_some_and(|&(j, _)| j < start) {
+                lo_q.pop_front();
+            }
+            if good_run >= p {
+                let high = hi_q.front().unwrap().1;
+                let low = lo_q.front().unwrap().1;
+                let r = if high == low {
+                    -50.0
+                } else {
+                    -100.0 * (high - c) / (high - low)
+                };
+                out.push(finite(r));
+            } else {
+                out.push(None);
+            }
+        }
+        out
     }
 }
 

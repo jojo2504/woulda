@@ -115,6 +115,15 @@ pub trait Rule {
         None
     }
 
+    /// Packed 64-bar word of known results for bars `word_idx * 64 .. (word_idx + 1) * 64`,
+    /// when every bar in that word is precomputed and immutable after `prepare`.
+    #[doc(hidden)]
+    #[inline]
+    fn __known_word(&self, state: &Self::State, word_idx: usize) -> Option<u64> {
+        let _ = (state, word_idx);
+        None
+    }
+
     /// Holds when both hold. `next` is only evaluated if `self` holds.
     fn and<R: Rule>(self, next: R) -> And<Self, R>
     where
@@ -228,6 +237,24 @@ pub trait Payable {
         false
     }
 
+    /// Packed 64-bar bitmask of bars in `word_idx * 64 .. (word_idx + 1) * 64`
+    /// that may be active (bit = 0 means certainly idle and immutable after `prepare`).
+    /// `None` means fall back to per-bar [`idle`](Payable::idle).
+    #[doc(hidden)]
+    #[inline]
+    fn __active_word(&self, state: &Self::State, word_idx: usize) -> Option<u64> {
+        let _ = (state, word_idx);
+        None
+    }
+
+    /// Like [`execute`](Payable::execute), called when [`__active_word`](Payable::__active_word)
+    /// already proved the outer guard holds on this bar.
+    #[doc(hidden)]
+    #[inline]
+    fn __execute_active(&self, ctx: &mut Ctx<'_>, state: &mut Self::State) -> ControlFlow<Stop> {
+        self.execute(ctx, state)
+    }
+
     /// Runs `self`, then `next`. A [`Stop::Fail`] in one withdraws only its
     /// own orders; a [`Stop::Veto`] stops both.
     fn also<P: Payable>(self, next: P) -> Also<Self, P>
@@ -242,6 +269,7 @@ pub trait Payable {
 }
 
 /// Index of the current bar of `view`.
+#[inline]
 fn bar_index(view: &View<'_>) -> usize {
     view.series().len().wrapping_sub(1)
 }
@@ -273,11 +301,21 @@ impl<A: Rule, B: Rule> Rule for And<A, B> {
 
     // `second` only runs when `first` holds, so a known `false` first
     // decides alone, and an unknown first must be evaluated.
+    #[inline]
     fn known(&self, state: &Self::State, i: usize) -> Option<bool> {
         match self.first.known(&state.0, i)? {
             false => Some(false),
             true => self.second.known(&state.1, i),
         }
+    }
+
+    #[inline]
+    fn __known_word(&self, state: &Self::State, word_idx: usize) -> Option<u64> {
+        let a = self.first.__known_word(&state.0, word_idx)?;
+        if a == 0 {
+            return Some(0);
+        }
+        Some(a & self.second.__known_word(&state.1, word_idx)?)
     }
 }
 
@@ -306,11 +344,21 @@ impl<A: Rule, B: Rule> Rule for Or<A, B> {
         self.second.tickers(out);
     }
 
+    #[inline]
     fn known(&self, state: &Self::State, i: usize) -> Option<bool> {
         match self.first.known(&state.0, i)? {
             true => Some(true),
             false => self.second.known(&state.1, i),
         }
+    }
+
+    #[inline]
+    fn __known_word(&self, state: &Self::State, word_idx: usize) -> Option<u64> {
+        let a = self.first.__known_word(&state.0, word_idx)?;
+        if a == u64::MAX {
+            return Some(u64::MAX);
+        }
+        Some(a | self.second.__known_word(&state.1, word_idx)?)
     }
 }
 
@@ -335,8 +383,14 @@ impl<A: Rule> Rule for Not<A> {
         self.inner.tickers(out);
     }
 
+    #[inline]
     fn known(&self, state: &Self::State, i: usize) -> Option<bool> {
         self.inner.known(state, i).map(|holds| !holds)
+    }
+
+    #[inline]
+    fn __known_word(&self, state: &Self::State, word_idx: usize) -> Option<u64> {
+        self.inner.__known_word(state, word_idx).map(|w| !w)
     }
 }
 
@@ -371,12 +425,33 @@ impl<R: Rule, P: Payable> Payable for Then<R, P> {
         self.payable.tickers(out);
     }
 
+    #[inline]
     fn idle(&self, state: &Self::State, i: usize) -> bool {
         match self.rule.known(&state.0, i) {
             Some(false) => true,
             Some(true) => self.payable.idle(&state.1, i),
             None => false,
         }
+    }
+
+    #[inline]
+    fn __active_word(&self, state: &Self::State, word_idx: usize) -> Option<u64> {
+        let mask = self.rule.__known_word(&state.0, word_idx)?;
+        if mask == 0 {
+            return Some(0);
+        }
+        match self.payable.__active_word(&state.1, word_idx) {
+            Some(pm) => Some(mask & pm),
+            None => Some(mask),
+        }
+    }
+
+    #[inline]
+    fn __execute_active(&self, ctx: &mut Ctx<'_>, state: &mut Self::State) -> ControlFlow<Stop> {
+        // `__active_word` only returns `Some(mask)` with this bit set when
+        // `self.rule.__known_word` was `1` for this bar, so `self.rule` is
+        // guaranteed to hold without re-traversing its tree.
+        contain(ctx, |ctx| self.payable.__execute_active(ctx, &mut state.1))
     }
 }
 
@@ -405,8 +480,17 @@ impl<A: Payable, B: Payable> Payable for Also<A, B> {
         self.second.tickers(out);
     }
 
+    #[inline]
     fn idle(&self, state: &Self::State, i: usize) -> bool {
         self.first.idle(&state.0, i) && self.second.idle(&state.1, i)
+    }
+
+    #[inline]
+    fn __active_word(&self, state: &Self::State, word_idx: usize) -> Option<u64> {
+        Some(
+            self.first.__active_word(&state.0, word_idx)?
+                | self.second.__active_word(&state.1, word_idx)?,
+        )
     }
 }
 

@@ -1,10 +1,8 @@
 //! Keltner Channels.
 
-use crate::data::Bar;
+use crate::data::{Bar, BarData};
 use crate::indicator::Series;
-use crate::indicator::{
-    Bands, Indicator, Source, ema_series, finite, pad, tail_of, true_ranges, wilder_series,
-};
+use crate::indicator::{Bands, Indicator, tail_of};
 
 /// Keltner Channels: EMA of closes, plus and minus `multiplier` times the
 /// Wilder ATR.
@@ -66,26 +64,79 @@ impl Indicator for Keltner {
         tail_of(&self.history(&Series::new(series)), n)
     }
 
-    // EMA and ATR depend on the whole history: compute every bar in one pass.
+    // EMA and ATR depend on the whole history: compute every bar in one fused
+    // streaming pass with zero intermediate allocations.
     fn history(&self, series: &Series<'_>) -> Vec<Option<Bands>> {
         let len = series.len();
-        let ema = ema_series(&Source::Close.values(series), self.period);
-        let atr = wilder_series(&true_ranges(series), self.atr_period);
-        let middle = pad(len, ema.into_iter().map(Some));
-        let atr = pad(len, atr.into_iter().map(Some));
-        middle
-            .into_iter()
-            .zip(atr)
-            .map(|(middle, atr)| {
-                let (middle, atr) = (middle?, atr?);
+        let warmup = self.period.max(self.atr_period);
+        if len < warmup {
+            return vec![None; len];
+        }
+        let mut out = Vec::with_capacity(len);
+        out.resize(warmup - 1, None);
+
+        let alpha_ema = 2.0 / (self.period as f64 + 1.0);
+        let b_ema = 1.0 - alpha_ema;
+        let alpha_atr = 1.0 / self.atr_period as f64;
+        let b_atr = 1.0 - alpha_atr;
+
+        let mut sum_c = 0.0;
+        let mut ema = 0.0;
+        let mut sum_tr = 0.0;
+        let mut atr = 0.0;
+        let mut prev_c = 0.0_f64;
+
+        for (i, b) in series.iter().enumerate() {
+            let (h, l, c) = (b.high(), b.low(), b.close());
+            let tr = if i == 0 {
+                if h.is_finite() && l.is_finite() {
+                    h - l
+                } else {
+                    f64::NAN
+                }
+            } else if h.is_finite() && l.is_finite() && prev_c.is_finite() {
+                (h - l).max((h - prev_c).abs()).max((l - prev_c).abs())
+            } else {
+                f64::NAN
+            };
+            prev_c = c;
+
+            if i + 1 < self.period {
+                sum_c += c;
+            } else if i + 1 == self.period {
+                sum_c += c;
+                ema = sum_c / self.period as f64;
+            } else {
+                ema = b_ema * ema + alpha_ema * c;
+            }
+
+            if i + 1 < self.atr_period {
+                sum_tr += tr;
+            } else if i + 1 == self.atr_period {
+                sum_tr += tr;
+                atr = sum_tr * alpha_atr;
+            } else {
+                atr = b_atr * atr + alpha_atr * tr;
+            }
+
+            if i + 1 >= warmup {
                 let width = self.multiplier * atr;
-                Some(Bands {
-                    upper: finite(middle + width)?,
-                    middle: finite(middle)?,
-                    lower: finite(middle - width)?,
-                })
-            })
-            .collect()
+                let upper = ema + width;
+                let lower = ema - width;
+                out.push(
+                    if upper.is_finite() && ema.is_finite() && lower.is_finite() {
+                        Some(Bands {
+                            upper,
+                            middle: ema,
+                            lower,
+                        })
+                    } else {
+                        None
+                    },
+                );
+            }
+        }
+        out
     }
 }
 

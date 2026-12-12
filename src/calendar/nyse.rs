@@ -39,8 +39,33 @@ pub fn is_holiday(date: Date) -> bool {
     if is_weekend(date) {
         return false;
     }
-    let closed = SPECIAL_CLOSURES.contains(&(date.year(), date.month() as u8, date.day()));
-    closed || holidays(date.year()).contains(&Some(date))
+    let year = date.year();
+    let month = date.month();
+    let day = date.day();
+    if SPECIAL_CLOSURES.contains(&(year, month as u8, day)) {
+        return true;
+    }
+    // Dispatch on month so we only compute the 0-2 holidays that can fall in
+    // this month instead of evaluating all 10 (including Easter) every time.
+    let d = Some(date);
+    match month {
+        Month::January => {
+            observed(year, Month::January, 1, false) == d
+                || (year >= 1998 && nth_weekday(year, Month::January, Weekday::Monday, 3) == d)
+        }
+        Month::February => nth_weekday(year, Month::February, Weekday::Monday, 3) == d,
+        Month::March | Month::April => easter(year).checked_sub(Duration::days(2)) == d,
+        Month::May => last_weekday(year, Month::May, Weekday::Monday) == d,
+        Month::June => year >= 2022 && observed(year, Month::June, 19, true) == d,
+        Month::July => observed(year, Month::July, 4, true) == d,
+        Month::August | Month::October => false,
+        Month::September => nth_weekday(year, Month::September, Weekday::Monday, 1) == d,
+        Month::November => nth_weekday(year, Month::November, Weekday::Thursday, 4) == d,
+        Month::December => {
+            observed(year, Month::December, 25, true) == d
+                || (day == 31 && observed(year + 1, Month::January, 1, false) == d)
+        }
+    }
 }
 
 /// Whether the NYSE trades on `date`: a weekday that is not a holiday.
@@ -55,14 +80,18 @@ pub fn early_close(date: Date) -> Option<Time> {
         return None;
     }
     let year = date.year();
-    let early = if date.month() == Month::July && date.day() == 3 {
-        year >= 1996 && Date::from_calendar_date(year, Month::July, 4).is_ok_and(|d| !is_weekend(d))
-    } else if date.month() == Month::December && date.day() == 24 {
-        true
-    } else {
-        nth_weekday(year, Month::November, Weekday::Thursday, 4)
-            .and_then(|thanksgiving| thanksgiving.checked_add(Duration::days(1)))
-            == Some(date)
+    let early = match date.month() {
+        Month::July if date.day() == 3 => {
+            year >= 1996
+                && Date::from_calendar_date(year, Month::July, 4).is_ok_and(|d| !is_weekend(d))
+        }
+        Month::December if date.day() == 24 => true,
+        Month::November => {
+            nth_weekday(year, Month::November, Weekday::Thursday, 4)
+                .and_then(|thanksgiving| thanksgiving.checked_add(Duration::days(1)))
+                == Some(date)
+        }
+        _ => false,
     };
     early.then_some(time::macros::time!(13:00))
 }
@@ -96,24 +125,6 @@ pub fn easter(year: i32) -> Date {
 /// Whether `date` is a Saturday or Sunday.
 fn is_weekend(date: Date) -> bool {
     matches!(date.weekday(), Weekday::Saturday | Weekday::Sunday)
-}
-
-/// The NYSE full-day holidays of `year`, as observed. Fixed-date holidays
-/// on a Saturday move to the Friday before (New Year's Day excepted), on a
-/// Sunday to the Monday after.
-fn holidays(year: i32) -> [Option<Date>; 10] {
-    [
-        observed(year, Month::January, 1, false),
-        nth_weekday(year, Month::January, Weekday::Monday, 3).filter(|_| year >= 1998),
-        nth_weekday(year, Month::February, Weekday::Monday, 3),
-        easter(year).checked_sub(Duration::days(2)),
-        last_weekday(year, Month::May, Weekday::Monday),
-        observed(year, Month::June, 19, true).filter(|_| year >= 2022),
-        observed(year, Month::July, 4, true),
-        nth_weekday(year, Month::September, Weekday::Monday, 1),
-        nth_weekday(year, Month::November, Weekday::Thursday, 4),
-        observed(year, Month::December, 25, true),
-    ]
 }
 
 /// The observed date of a fixed-date holiday. A Saturday is observed on the
@@ -246,5 +257,34 @@ mod tests {
         assert!(is_holiday(date!(2025 - 01 - 09)));
         assert!(!is_trading_day(date!(2025 - 01 - 09)));
         assert_eq!(early_close(date!(2025 - 01 - 09)), None);
+    }
+
+    #[test]
+    fn month_dispatch_matches_full_holiday_list_1990_to_2030() {
+        for year in 1990..=2030 {
+            let full_holidays = [
+                observed(year, Month::January, 1, false),
+                (year >= 1998)
+                    .then(|| nth_weekday(year, Month::January, Weekday::Monday, 3))
+                    .flatten(),
+                nth_weekday(year, Month::February, Weekday::Monday, 3),
+                easter(year).checked_sub(Duration::days(2)),
+                last_weekday(year, Month::May, Weekday::Monday),
+                (year >= 2022)
+                    .then(|| observed(year, Month::June, 19, true))
+                    .flatten(),
+                observed(year, Month::July, 4, true),
+                nth_weekday(year, Month::September, Weekday::Monday, 1),
+                nth_weekday(year, Month::November, Weekday::Thursday, 4),
+                observed(year, Month::December, 25, true),
+                observed(year + 1, Month::January, 1, false),
+            ];
+            for d in days_of(year) {
+                let expected_holiday = !is_weekend(d)
+                    && (SPECIAL_CLOSURES.contains(&(year, d.month() as u8, d.day()))
+                        || full_holidays.contains(&Some(d)));
+                assert_eq!(is_holiday(d), expected_holiday, "holiday mismatch on {d}");
+            }
+        }
     }
 }

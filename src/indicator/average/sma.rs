@@ -73,27 +73,70 @@ impl<I: Indicator<Output = f64>> Indicator for Sma<I> {
     // in the last bits of the float, from summing in a different order.
     fn history(&self, series: &Series<'_>) -> Vec<Option<f64>> {
         let input = cached_history(&self.input, series);
+        let n = input.len();
         let p = self.period;
-        let mut out = Vec::with_capacity(input.len());
-        // Sum of the last `run` values, all defined.
-        let (mut sum, mut run) = (0.0, 0);
-        for (i, v) in input.iter().enumerate() {
-            let Some(x) = *v else {
+        if n < p {
+            return vec![None; n];
+        }
+        let inv_p = 1.0 / p as f64;
+        let mut out = Vec::with_capacity(n);
+        let mut sum = 0.0;
+        let mut run = 0usize;
+        let mut i = 0usize;
+        while i < n {
+            if let Some(x) = input[i] {
+                sum += x;
+                run += 1;
+                if run == p {
+                    out.push(finite(sum * inv_p));
+                    i += 1;
+                    // Tight 4-way unrolled prefix-sum loop while the window stays gap-free.
+                    while i + 4 <= n {
+                        if let (Some(n0), Some(n1), Some(n2), Some(n3)) =
+                            (input[i], input[i + 1], input[i + 2], input[i + 3])
+                        {
+                            let d0 = n0 - input[i - p].unwrap_or(0.0);
+                            let d1 = n1 - input[i + 1 - p].unwrap_or(0.0);
+                            let d2 = n2 - input[i + 2 - p].unwrap_or(0.0);
+                            let d3 = n3 - input[i + 3 - p].unwrap_or(0.0);
+                            let d01 = d0 + d1;
+                            let d23 = d2 + d3;
+                            let s0 = sum + d0;
+                            let s1 = sum + d01;
+                            let s2 = s1 + d2;
+                            let s3 = sum + (d01 + d23);
+                            sum = s3;
+                            out.extend_from_slice(&[
+                                finite(s0 * inv_p),
+                                finite(s1 * inv_p),
+                                finite(s2 * inv_p),
+                                finite(s3 * inv_p),
+                            ]);
+                            i += 4;
+                        } else {
+                            break;
+                        }
+                    }
+                    while i < n {
+                        let Some(next) = input[i] else {
+                            (sum, run) = (0.0, 0);
+                            out.push(None);
+                            i += 1;
+                            break;
+                        };
+                        let old = input[i - p].unwrap_or(0.0);
+                        sum += next - old;
+                        out.push(finite(sum * inv_p));
+                        i += 1;
+                    }
+                    continue;
+                }
+                out.push(None);
+            } else {
                 (sum, run) = (0.0, 0);
                 out.push(None);
-                continue;
-            };
-            sum += x;
-            run += 1;
-            if run > p {
-                sum -= input[i - p].unwrap_or(0.0);
-                run = p;
             }
-            out.push(if run == p {
-                finite(sum / p as f64)
-            } else {
-                None
-            });
+            i += 1;
         }
         out
     }

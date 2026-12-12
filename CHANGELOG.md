@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.1
+
+### Performance
+- **Backtest engine & portfolio**: eliminated per-slot heap allocations, added 64-bar block-transposed active-ticker scheduling, implicit aligned cursors, cache-line-packed `Position` (64 B), hoisted `Ctx` (64 B) / `SlotView` (40 B), compact `Pending` (120 B) + `legs_pool`, `held_bits` + `pending_counts` fast paths, cache-tiled transposed close/open buffers for sweeps and parallel runs, dedicated spot-cash market-fill fast path with software prefetching, O(k) 4-bucket fill ordering, and `PreparedData::sweep()` borrowing `&Config` without nested Rayon oversubscription.
+- **Indicators & signals**: replaced `Memo` with `RwLock<FxHashMap>` and pointer-fast signal keys, added branchless constant-signal fast paths, 4-step prefix-invariant smoothing recurrences (`Ema`, `Rsi`, `Macd`, `Adx`, `Atr`, `Keltner`, `Supertrend`), 4-way prefix-sum `Sma`, O(N) rolling `Bollinger`/`StdDev`/`Wma`/`Hma`/`Kama`, and O(N) `history()` overrides across 15+ indicators.
+- **Data, calendar & metrics**: added sorted single-pass fast path and const-generic timestamp snapping in `data::prepare`, month-dispatched NYSE holiday/early-close checks with session caching, zero-alloc drawdown episodes, and O(N) `select_nth_unstable_by` tail risk (VaR/CVaR 95/99).
+- **Benchmarks**: 2.2×–4.25× faster across single runs, parallel runs, and 64-param sweeps (up to 1,006 backtests/s on 100×5,000 and 366 backtests/s on 500×2,500), with zero breaking API or serde changes.
+
 ## 0.5.0
 
 ### Breaking Changes

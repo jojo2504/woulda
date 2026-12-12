@@ -55,8 +55,9 @@ pub mod volume;
 use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Deref;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use crate::backtest::Ctx;
 use crate::backtest::config::{Ticker, TickerId};
@@ -179,6 +180,49 @@ pub struct Series<'a> {
     memo: Option<&'a Memo>,
 }
 
+/// Fast non-cryptographic hasher for internal indicator memo tables.
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        while bytes.len() >= 8 {
+            let chunk = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+            h = (h.rotate_left(5) ^ chunk).wrapping_mul(K);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let chunk = u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64;
+            h = (h.rotate_left(5) ^ chunk).wrapping_mul(K);
+            bytes = &bytes[4..];
+        }
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+
 /// Histories already computed for one ticker, by [`Indicator::key`].
 ///
 /// The engine keeps one per ticker for a whole run (and for every run of
@@ -187,15 +231,37 @@ pub struct Series<'a> {
 /// [`of`](Indicator::of) from other tickers is computed once. Safe to share
 /// between threads.
 #[derive(Default)]
-pub struct Memo(Mutex<HashMap<MemoKey, Arc<dyn Any + Send + Sync>>>);
+pub struct Memo(RwLock<FastMap<MemoKey, Arc<dyn Any + Send + Sync>>>);
 
-/// Indicator type name and [`Indicator::key`].
-type MemoKey = (&'static str, String);
+/// Key into [`Memo`]. Stores `&'static str` type names directly to avoid
+/// heap-allocating formatted type names on every lookup.
+#[derive(Eq, Hash)]
+enum MemoKey {
+    Named(&'static str, String),
+    Signal(&'static str, &'static str, &'static str, String),
+}
+
+impl PartialEq for MemoKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        #[inline]
+        fn fast_str_eq(a: &'static str, b: &'static str) -> bool {
+            (a.as_ptr() == b.as_ptr() && a.len() == b.len()) || a == b
+        }
+        match (self, other) {
+            (MemoKey::Named(k1, s1), MemoKey::Named(k2, s2)) => s1 == s2 && fast_str_eq(k1, k2),
+            (MemoKey::Signal(n1, a1, b1, s1), MemoKey::Signal(n2, a2, b2, s2)) => {
+                s1 == s2 && fast_str_eq(n1, n2) && fast_str_eq(a1, a2) && fast_str_eq(b1, b2)
+            }
+            _ => false,
+        }
+    }
+}
 
 impl Memo {
     /// Number of cached values.
     pub fn len(&self) -> usize {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).len()
+        self.0.read().unwrap_or_else(PoisonError::into_inner).len()
     }
 
     /// Whether nothing is cached.
@@ -214,7 +280,7 @@ impl Memo {
 
 impl fmt::Debug for Memo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let entries = self.0.lock().unwrap_or_else(PoisonError::into_inner).len();
+        let entries = self.0.read().unwrap_or_else(PoisonError::into_inner).len();
         f.debug_struct("Memo").field("entries", &entries).finish()
     }
 }
@@ -227,10 +293,12 @@ pub type History<T> = Arc<Vec<Option<T>>>;
 /// Indicators call this on their inputs instead of `history`. A hit costs
 /// one key and no copy.
 pub fn cached_history<I: Indicator>(indicator: &I, series: &Series<'_>) -> History<I::Output> {
-    match indicator.key() {
-        Some(key) => memoize(series, std::any::type_name::<I>(), key, || {
-            indicator.history(series)
-        }),
+    match indicator.__memo_key() {
+        Some(key) => memoize_key(
+            series,
+            MemoKey::Named(std::any::type_name::<I>(), key),
+            || indicator.history(series),
+        ),
         None => Arc::new(indicator.history(series)),
     }
 }
@@ -244,22 +312,47 @@ pub fn memoize<T: Send + Sync + 'static>(
     key: String,
     compute: impl FnOnce() -> T,
 ) -> Arc<T> {
+    memoize_key(series, MemoKey::Named(kind, key), compute)
+}
+
+/// Like [`memoize`], for comparison signals keyed by `(op, type_a, type_b, key)`.
+pub(crate) fn memoize_signal<T: Send + Sync + 'static>(
+    series: &Series<'_>,
+    op: &'static str,
+    type_a: &'static str,
+    type_b: &'static str,
+    key: String,
+    compute: impl FnOnce() -> T,
+) -> Arc<T> {
+    memoize_key(series, MemoKey::Signal(op, type_a, type_b, key), compute)
+}
+
+fn memoize_key<T: Send + Sync + 'static>(
+    series: &Series<'_>,
+    key: MemoKey,
+    compute: impl FnOnce() -> T,
+) -> Arc<T> {
     let Some(memo) = series.memo else {
         return Arc::new(compute());
     };
-    // Take (or create) the slot under the map lock, compute outside it.
-    // Threads asking for the same key while it is computed wait for it
-    // instead of computing it again.
-    let slot = memo
-        .0
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .entry((kind, key))
-        .or_insert_with(|| Arc::new(OnceLock::<Arc<T>>::new()))
-        .clone();
+    // Fast path: concurrent read lock when the entry already exists.
+    let slot = {
+        let guard = memo.0.read().unwrap_or_else(PoisonError::into_inner);
+        guard.get(&key).cloned()
+    };
+    let slot = match slot {
+        Some(slot) => slot,
+        None => memo
+            .0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(key)
+            .or_insert_with(|| Arc::new(OnceLock::<Arc<T>>::new()))
+            .clone(),
+    };
     match slot.downcast::<OnceLock<Arc<T>>>() {
         Ok(slot) => Arc::clone(slot.get_or_init(|| Arc::new(compute()))),
-        // `kind` decides the type, so this does not happen.
+        // `kind` / `type_id` decides the type, so this does not happen.
         Err(_) => Arc::new(compute()),
     }
 }
@@ -357,6 +450,23 @@ pub trait Indicator {
     /// (the default) never shares. Built-in indicators return their
     /// `Debug` text, unless they hold a closure.
     fn key(&self) -> Option<String> {
+        None
+    }
+
+    /// Internal memoization key: matches [`key`](Indicator::key) for all
+    /// standard indicators, and also allows stateless (zero-sized) `Map`
+    /// closures to share their history across sweep runs.
+    #[doc(hidden)]
+    fn __memo_key(&self) -> Option<String> {
+        self.key()
+    }
+
+    /// Returns `Some(val)` if this indicator is a compile-time constant
+    /// (e.g. `f64`), allowing signal packers to compare directly against a
+    /// scalar without allocating a history vector.
+    #[doc(hidden)]
+    #[inline]
+    fn __constant(&self) -> Option<Option<f64>> {
         None
     }
 
@@ -580,6 +690,12 @@ impl Indicator for f64 {
     fn history(&self, series: &Series<'_>) -> Vec<Option<f64>> {
         vec![finite(*self); series.len()]
     }
+
+    #[doc(hidden)]
+    #[inline]
+    fn __constant(&self) -> Option<Option<f64>> {
+        Some(finite(*self))
+    }
 }
 
 /// The raw bar value, e.g. `Source::Close.above(Sma::new(200))`.
@@ -602,7 +718,23 @@ impl Indicator for Source {
     }
 
     fn history(&self, series: &Series<'_>) -> Vec<Option<f64>> {
-        series.iter().map(|b| finite(self.read(b))).collect()
+        // Hoist Source dispatch out of the bar loop for a tight stride-64 scan.
+        let bars = series.bars();
+        let mut out = Vec::with_capacity(bars.len());
+        match *self {
+            Source::Open => out.extend(bars.iter().map(|b| finite(b.open()))),
+            Source::High => out.extend(bars.iter().map(|b| finite(b.high()))),
+            Source::Low => out.extend(bars.iter().map(|b| finite(b.low()))),
+            Source::Close => out.extend(bars.iter().map(|b| finite(b.close()))),
+            Source::AdjClose => out.extend(bars.iter().map(|b| finite(b.adjclose()))),
+            Source::Volume => out.extend(bars.iter().map(|b| Some(b.volume() as f64))),
+            Source::Median => out.extend(bars.iter().map(|b| finite((b.high() + b.low()) / 2.0))),
+            Source::Typical => out.extend(
+                bars.iter()
+                    .map(|b| finite((b.high() + b.low() + b.close()) / 3.0)),
+            ),
+        }
+        out
     }
 }
 
@@ -678,7 +810,17 @@ where
 {
     type Output = f64;
 
-    // No `key`: the closure cannot be compared. Its input is still shared.
+    // No public `key`: closures may capture state. Zero-sized (stateless)
+    // closures have a unique type per closure expression and carry no state,
+    // so they can safely share computations via `__memo_key`.
+    fn __memo_key(&self) -> Option<String> {
+        if std::mem::size_of::<F>() == 0 {
+            self.inner.__memo_key()
+        } else {
+            None
+        }
+    }
+
     fn tickers(&self, out: &mut Vec<Ticker>) {
         self.inner.tickers(out);
     }
@@ -839,17 +981,20 @@ pub struct Bands {
 // ---------------------------------------------------------------------------
 
 /// `Some(x)` if `x` is finite.
+#[inline]
 pub fn finite(x: f64) -> Option<f64> {
     x.is_finite().then_some(x)
 }
 
 /// The last `period` bars, or `None` if the series is shorter.
+#[inline]
 pub fn last_n(series: &[Bar], period: usize) -> Option<&[Bar]> {
     series.get(series.len().checked_sub(period)?..)
 }
 
 /// Linearly weighted mean: weights `1, 2, ..., n`, oldest first.
 /// `None` if empty or non-finite.
+#[inline]
 pub fn weighted_mean(values: &[f64]) -> Option<f64> {
     let n = values.len() as f64;
     let sum: f64 = values
@@ -861,26 +1006,105 @@ pub fn weighted_mean(values: &[f64]) -> Option<f64> {
 }
 
 /// Arithmetic mean. `None` if empty or non-finite.
+#[inline]
 pub fn mean(values: &[f64]) -> Option<f64> {
     if values.is_empty() {
         return None;
     }
-    finite(values.iter().sum::<f64>() / values.len() as f64)
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
+    let mut chunks = values.chunks_exact(4);
+    for c in &mut chunks {
+        s0 += c[0];
+        s1 += c[1];
+        s2 += c[2];
+        s3 += c[3];
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    for &v in chunks.remainder() {
+        sum += v;
+    }
+    finite(sum / values.len() as f64)
+}
+
+/// Population mean and standard deviation in a single SIMD-friendly shifted
+/// pass (avoids catastrophic cancellation and eliminates the second pass).
+#[inline]
+pub(crate) fn mean_and_std(values: &[f64]) -> Option<(f64, f64)> {
+    let n = values.len();
+    if n == 0 {
+        return None;
+    }
+    let base = values[0];
+    if !base.is_finite() {
+        return None;
+    }
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
+    let (mut q0, mut q1, mut q2, mut q3) = (0.0, 0.0, 0.0, 0.0);
+    let mut chunks = values.chunks_exact(4);
+    for c in &mut chunks {
+        let d0 = c[0] - base;
+        let d1 = c[1] - base;
+        let d2 = c[2] - base;
+        let d3 = c[3] - base;
+        s0 += d0;
+        s1 += d1;
+        s2 += d2;
+        s3 += d3;
+        q0 += d0 * d0;
+        q1 += d1 * d1;
+        q2 += d2 * d2;
+        q3 += d3 * d3;
+    }
+    let mut sum_d = (s0 + s1) + (s2 + s3);
+    let mut sum_d2 = (q0 + q1) + (q2 + q3);
+    for &v in chunks.remainder() {
+        let d = v - base;
+        sum_d += d;
+        sum_d2 += d * d;
+    }
+    let inv_n = 1.0 / n as f64;
+    let mean_d = sum_d * inv_n;
+    let mean = base + mean_d;
+    let var = (sum_d2 * inv_n - mean_d * mean_d).max(0.0);
+    let sd = var.sqrt();
+    if mean.is_finite() && sd.is_finite() {
+        Some((mean, sd))
+    } else {
+        None
+    }
 }
 
 /// Population standard deviation. `None` if empty or non-finite.
+#[inline]
 pub fn std_dev(values: &[f64]) -> Option<f64> {
-    std_dev_around(values, mean(values)?)
+    mean_and_std(values).map(|(_, sd)| sd)
 }
 
 /// Population standard deviation of `values` around their mean `m`, for
 /// callers that already have it.
+#[inline]
 pub fn std_dev_around(values: &[f64], m: f64) -> Option<f64> {
     if values.is_empty() {
         return None;
     }
-    let var = values.iter().map(|v| (v - m).powi(2)).sum::<f64>() / values.len() as f64;
-    finite(var.sqrt())
+    let (mut q0, mut q1, mut q2, mut q3) = (0.0, 0.0, 0.0, 0.0);
+    let mut chunks = values.chunks_exact(4);
+    for c in &mut chunks {
+        let d0 = c[0] - m;
+        let d1 = c[1] - m;
+        let d2 = c[2] - m;
+        let d3 = c[3] - m;
+        q0 += d0 * d0;
+        q1 += d1 * d1;
+        q2 += d2 * d2;
+        q3 += d3 * d3;
+    }
+    let mut sum_sq = (q0 + q1) + (q2 + q3);
+    for &v in chunks.remainder() {
+        let d = v - m;
+        sum_sq += d * d;
+    }
+    finite((sum_sq / values.len() as f64).sqrt())
 }
 
 /// The values of an input history from its first defined value on.
@@ -917,29 +1141,295 @@ where
 /// `f` over each full window of `period` values of `history`.
 /// `None` where the window is not full yet or holds a gap.
 /// Builds [`Indicator::history`] for window indicators in `O(n * period)`.
+#[inline]
 pub fn window_history<T>(
     history: &[Option<f64>],
     period: usize,
     f: impl Fn(&[f64]) -> Option<T>,
 ) -> Vec<Option<T>> {
-    // Values side by side (gaps as 0, never read), and the number of gaps
-    // before each bar: a window is complete when no gap falls inside it,
-    // and is then passed to `f` as a slice, without copying.
-    let values: Vec<f64> = history.iter().map(|v| v.unwrap_or(0.0)).collect();
-    let mut gaps = Vec::with_capacity(history.len() + 1);
-    gaps.push(0usize);
-    for v in history {
-        gaps.push(gaps[gaps.len() - 1] + usize::from(v.is_none()));
+    let n = history.len();
+    let mut out = Vec::with_capacity(n);
+    if period == 0 || n < period {
+        out.resize_with(n, || None);
+        return out;
     }
-    (0..history.len())
-        .map(|i| {
-            let start = (i + 1).checked_sub(period)?;
-            if gaps[i + 1] != gaps[start] {
-                return None;
+    let mut values = Vec::with_capacity(n);
+    let mut has_gaps = false;
+    for v in history {
+        match *v {
+            Some(x) => values.push(x),
+            None => {
+                has_gaps = true;
+                values.push(0.0);
             }
-            f(values.get(start..=i)?)
-        })
-        .collect()
+        }
+    }
+    if !has_gaps {
+        // Common fast path: no gaps at all — skip prefix-sum allocation and checks.
+        out.resize_with(period - 1, || None);
+        for i in (period - 1)..n {
+            out.push(f(&values[i + 1 - period..=i]));
+        }
+        return out;
+    }
+    // Track length of current contiguous run of `Some` values (no extra `gaps` Vec).
+    let mut run = 0usize;
+    for (i, v) in history.iter().enumerate() {
+        if v.is_some() {
+            run += 1;
+            if run >= period {
+                out.push(f(&values[i + 1 - period..=i]));
+            } else {
+                out.push(None);
+            }
+        } else {
+            run = 0;
+            out.push(None);
+        }
+    }
+    out
+}
+
+/// Rolling mean and population standard deviation over each full window of
+/// `period` values of `history`.
+///
+/// For `period <= 8`, evaluates each window directly with [`mean_and_std`]
+/// (bit-exact with [`Indicator::value`]). For `period > 8`, maintains a
+/// shifted O(1)-per-bar rolling sum and sum-of-squares with exact rebasing
+/// every 256 bars (and on gaps/overflow) and 4-way unrolled inner blocks to
+/// overlap `sqrt` latencies.
+pub(crate) fn rolling_mean_and_std_history<T>(
+    history: &[Option<f64>],
+    period: usize,
+    f: impl Fn(f64, f64) -> Option<T>,
+) -> Vec<Option<T>> {
+    if period <= 8 {
+        return window_history(history, period, |w| {
+            let (m, sd) = mean_and_std(w)?;
+            f(m, sd)
+        });
+    }
+    let n = history.len();
+    let mut out = Vec::with_capacity(n);
+    if n < period {
+        out.resize_with(n, || None);
+        return out;
+    }
+    let inv_p = 1.0 / period as f64;
+    let mut exact_buf: Vec<f64> = Vec::new();
+
+    #[inline]
+    fn rebase(history: &[Option<f64>], end: usize, period: usize) -> (f64, f64, f64) {
+        let start = end + 1 - period;
+        let anchor = history[end].unwrap_or(0.0);
+        let mut s = 0.0;
+        let mut s2 = 0.0;
+        for item in &history[start..=end] {
+            let d = item.unwrap_or(0.0) - anchor;
+            s += d;
+            s2 += d * d;
+        }
+        (anchor, s, s2)
+    }
+
+    let mut run = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        if history[i].is_none() {
+            run = 0;
+            out.push(None);
+            i += 1;
+            continue;
+        }
+        run += 1;
+        if run < period {
+            out.push(None);
+            i += 1;
+            continue;
+        }
+        // Rebase on the first full window and every 256 bars thereafter.
+        let (anchor, mut sum_d, mut sum_d2) = rebase(history, i, period);
+        let mean0 = anchor + sum_d * inv_p;
+        let var0 = (sum_d2 - sum_d * sum_d * inv_p) * inv_p;
+        if mean0.is_finite() && var0.is_finite() {
+            out.push(f(mean0, var0.max(0.0).sqrt()));
+        } else {
+            exact_buf.clear();
+            exact_buf.extend(
+                history[i + 1 - period..=i]
+                    .iter()
+                    .map(|x| x.unwrap_or(f64::NAN)),
+            );
+            out.push(mean_and_std(&exact_buf).and_then(|(m, sd)| f(m, sd)));
+        }
+        i += 1;
+        // Tight gap-free block of up to 256 bars, 4-way unrolled so 4 `sqrt`s overlap.
+        let block_end = (i + 256).min(n);
+        while i + 4 <= block_end && sum_d2.is_finite() {
+            let (Some(in0), Some(in1), Some(in2), Some(in3)) =
+                (history[i], history[i + 1], history[i + 2], history[i + 3])
+            else {
+                break;
+            };
+            let d_in0 = in0 - anchor;
+            let d_out0 = history[i - period].unwrap_or(0.0) - anchor;
+            let s0 = sum_d + (d_in0 - d_out0);
+            let q0 = sum_d2 + (d_in0 * d_in0 - d_out0 * d_out0);
+
+            let d_in1 = in1 - anchor;
+            let d_out1 = history[i + 1 - period].unwrap_or(0.0) - anchor;
+            let s1 = s0 + (d_in1 - d_out1);
+            let q1 = q0 + (d_in1 * d_in1 - d_out1 * d_out1);
+
+            let d_in2 = in2 - anchor;
+            let d_out2 = history[i + 2 - period].unwrap_or(0.0) - anchor;
+            let s2 = s1 + (d_in2 - d_out2);
+            let q2 = q1 + (d_in2 * d_in2 - d_out2 * d_out2);
+
+            let d_in3 = in3 - anchor;
+            let d_out3 = history[i + 3 - period].unwrap_or(0.0) - anchor;
+            let s3 = s2 + (d_in3 - d_out3);
+            let q3 = q2 + (d_in3 * d_in3 - d_out3 * d_out3);
+
+            let m0 = anchor + s0 * inv_p;
+            let diff0 = q0 - s0 * s0 * inv_p;
+            let m1 = anchor + s1 * inv_p;
+            let diff1 = q1 - s1 * s1 * inv_p;
+            let m2 = anchor + s2 * inv_p;
+            let diff2 = q2 - s2 * s2 * inv_p;
+            let m3 = anchor + s3 * inv_p;
+            let diff3 = q3 - s3 * s3 * inv_p;
+
+            // Detect catastrophic cancellation (e.g. entering a flat stretch after
+            // drifting far from `anchor`) and rebase cleanly when >8 digits are lost.
+            let well_conditioned = m0.is_finite()
+                && diff0.is_finite()
+                && diff0 >= 1e-8 * q0
+                && m1.is_finite()
+                && diff1.is_finite()
+                && diff1 >= 1e-8 * q1
+                && m2.is_finite()
+                && diff2.is_finite()
+                && diff2 >= 1e-8 * q2
+                && m3.is_finite()
+                && diff3.is_finite()
+                && diff3 >= 1e-8 * q3;
+
+            if well_conditioned {
+                sum_d = s3;
+                sum_d2 = q3;
+                let sd0 = (diff0 * inv_p).max(0.0).sqrt();
+                let sd1 = (diff1 * inv_p).max(0.0).sqrt();
+                let sd2 = (diff2 * inv_p).max(0.0).sqrt();
+                let sd3 = (diff3 * inv_p).max(0.0).sqrt();
+                out.push(f(m0, sd0));
+                out.push(f(m1, sd1));
+                out.push(f(m2, sd2));
+                out.push(f(m3, sd3));
+                i += 4;
+            } else {
+                // Re-process from `i` via exact rebase/fallback.
+                break;
+            }
+        }
+        while i < block_end {
+            let Some(x_in) = history[i] else {
+                run = 0;
+                out.push(None);
+                i += 1;
+                break;
+            };
+            if !sum_d2.is_finite() {
+                break;
+            }
+            let x_out = history[i - period].unwrap_or(0.0);
+            let d_in = x_in - anchor;
+            let d_out = x_out - anchor;
+            sum_d += d_in - d_out;
+            sum_d2 += d_in * d_in - d_out * d_out;
+            let mean = anchor + sum_d * inv_p;
+            let diff = sum_d2 - sum_d * sum_d * inv_p;
+            if mean.is_finite() && diff.is_finite() && diff >= 1e-8 * sum_d2 {
+                out.push(f(mean, (diff * inv_p).max(0.0).sqrt()));
+            } else {
+                // Rebase on cancellation or extreme magnitude.
+                exact_buf.clear();
+                exact_buf.extend(
+                    history[i + 1 - period..=i]
+                        .iter()
+                        .map(|x| x.unwrap_or(f64::NAN)),
+                );
+                out.push(mean_and_std(&exact_buf).and_then(|(m, sd)| f(m, sd)));
+                i += 1;
+                break;
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Rolling linearly weighted moving average over each full window of `period`
+/// values of `history`.
+///
+/// For `period <= 8`, evaluates each window directly with [`weighted_mean`]
+/// (bit-exact with [`Indicator::value`]). For `period > 8`, maintains the
+/// O(1)-per-bar recurrence `W' = W - S + p * x_in`, `S' = S - x_out + x_in`
+/// with exact rebasing every 256 bars to achieve O(n) runtime.
+pub(crate) fn rolling_wma_history(history: &[Option<f64>], period: usize) -> Vec<Option<f64>> {
+    if period <= 8 {
+        return window_history(history, period, weighted_mean);
+    }
+    let n = history.len();
+    let mut out = Vec::with_capacity(n);
+    if n < period {
+        out.resize_with(n, || None);
+        return out;
+    }
+    let pf = period as f64;
+    let inv_denom = 2.0 / (pf * (pf + 1.0));
+    let mut run = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        if history[i].is_none() {
+            run = 0;
+            out.push(None);
+            i += 1;
+            continue;
+        }
+        run += 1;
+        if run < period {
+            out.push(None);
+            i += 1;
+            continue;
+        }
+        // Rebase on first full window and every 256 bars thereafter.
+        let start = i + 1 - period;
+        let mut simple = 0.0;
+        let mut weighted = 0.0;
+        for (idx, item) in history[start..=i].iter().enumerate() {
+            let x = item.unwrap_or(0.0);
+            simple += x;
+            weighted += (idx + 1) as f64 * x;
+        }
+        out.push(finite(weighted * inv_denom));
+        i += 1;
+        let block_end = (i + 256).min(n);
+        while i < block_end {
+            let Some(x_in) = history[i] else {
+                run = 0;
+                out.push(None);
+                i += 1;
+                break;
+            };
+            let x_out = history[i - period].unwrap_or(0.0);
+            weighted = weighted - simple + pf * x_in;
+            simple = simple - x_out + x_in;
+            out.push(finite(weighted * inv_denom));
+            i += 1;
+        }
+    }
+    out
 }
 
 /// The last `n` values of a history, all defined. Implements
@@ -958,16 +1448,133 @@ pub fn tail_of<T: Copy>(history: &[Option<T>], n: usize) -> Option<Vec<T>> {
 /// Output `i` is the smoothed value at input `i + period - 1`, so the output
 /// is `period - 1` shorter than the input. Empty if the input is shorter
 /// than `period`.
+///
+/// Uses a 4-step prefix-invariant blocked recurrence (`y_k = b^k * acc + p_k`)
+/// to cut the loop-carried floating-point dependency chain by 4x while
+/// keeping `smooth_series(v)[i]` bit-for-bit identical to `smooth_series(&v[..=i+p-1])[i]`.
 pub fn smooth_series(values: &[f64], period: usize, alpha: f64) -> Vec<f64> {
     if period == 0 || values.len() < period {
         return Vec::new();
     }
-    let mut out = Vec::with_capacity(values.len() - period + 1);
+    let n = values.len() - period + 1;
+    let mut out = Vec::with_capacity(n);
     let mut acc = values[..period].iter().sum::<f64>() / period as f64;
     out.push(acc);
-    for &v in &values[period..] {
-        acc += alpha * (v - acc);
-        out.push(acc);
+    let rest = &values[period..];
+    let b1 = 1.0 - alpha;
+    let b2 = b1 * b1;
+    let b3 = b2 * b1;
+    let b4 = b2 * b2;
+    let mut chunks = rest.chunks_exact(4);
+    for c in &mut chunks {
+        let x0 = alpha * c[0];
+        let x1 = alpha * c[1];
+        let x2 = alpha * c[2];
+        let x3 = alpha * c[3];
+        let p1 = b1 * x0 + x1;
+        let p2 = b1 * p1 + x2;
+        let p3 = b1 * p2 + x3;
+        let y0 = b1 * acc + x0;
+        let y1 = b2 * acc + p1;
+        let y2 = b3 * acc + p2;
+        let y3 = b4 * acc + p3;
+        acc = y3;
+        out.extend_from_slice(&[y0, y1, y2, y3]);
+    }
+    let rem = chunks.remainder();
+    match rem.len() {
+        0 => {}
+        1 => {
+            let x0 = alpha * rem[0];
+            out.push(b1 * acc + x0);
+        }
+        2 => {
+            let x0 = alpha * rem[0];
+            let x1 = alpha * rem[1];
+            let p1 = b1 * x0 + x1;
+            out.extend_from_slice(&[b1 * acc + x0, b2 * acc + p1]);
+        }
+        _ => {
+            let x0 = alpha * rem[0];
+            let x1 = alpha * rem[1];
+            let x2 = alpha * rem[2];
+            let p1 = b1 * x0 + x1;
+            let p2 = b1 * p1 + x2;
+            out.extend_from_slice(&[b1 * acc + x0, b2 * acc + p1, b3 * acc + p2]);
+        }
+    }
+    out
+}
+
+/// Like [`smooth_series`], reading directly from `history: &[Option<f64>]`
+/// and writing the padded `Vec<Option<f64>>` in a single allocation.
+pub(crate) fn smooth_option_history(
+    history: &[Option<f64>],
+    period: usize,
+    alpha: f64,
+) -> Vec<Option<f64>> {
+    let total = history.len();
+    let start = history.iter().position(Option::is_some).unwrap_or(total);
+    let avail = total - start;
+    if period == 0 || avail < period {
+        return vec![None; total];
+    }
+    let mut out = Vec::with_capacity(total);
+    let lead = start + period - 1;
+    out.resize(lead, None);
+    let slice = &history[start..];
+    let mut sum = 0.0;
+    for v in &slice[..period] {
+        sum += v.unwrap_or(f64::NAN);
+    }
+    let mut acc = sum / period as f64;
+    out.push(finite(acc));
+    let rest = &slice[period..];
+    let b1 = 1.0 - alpha;
+    let b2 = b1 * b1;
+    let b3 = b2 * b1;
+    let b4 = b2 * b2;
+    let mut chunks = rest.chunks_exact(4);
+    for c in &mut chunks {
+        let x0 = alpha * c[0].unwrap_or(f64::NAN);
+        let x1 = alpha * c[1].unwrap_or(f64::NAN);
+        let x2 = alpha * c[2].unwrap_or(f64::NAN);
+        let x3 = alpha * c[3].unwrap_or(f64::NAN);
+        let p1 = b1 * x0 + x1;
+        let p2 = b1 * p1 + x2;
+        let p3 = b1 * p2 + x3;
+        let y0 = b1 * acc + x0;
+        let y1 = b2 * acc + p1;
+        let y2 = b3 * acc + p2;
+        let y3 = b4 * acc + p3;
+        acc = y3;
+        out.extend_from_slice(&[finite(y0), finite(y1), finite(y2), finite(y3)]);
+    }
+    let rem = chunks.remainder();
+    match rem.len() {
+        0 => {}
+        1 => {
+            let x0 = alpha * rem[0].unwrap_or(f64::NAN);
+            out.push(finite(b1 * acc + x0));
+        }
+        2 => {
+            let x0 = alpha * rem[0].unwrap_or(f64::NAN);
+            let x1 = alpha * rem[1].unwrap_or(f64::NAN);
+            let p1 = b1 * x0 + x1;
+            out.extend_from_slice(&[finite(b1 * acc + x0), finite(b2 * acc + p1)]);
+        }
+        _ => {
+            let x0 = alpha * rem[0].unwrap_or(f64::NAN);
+            let x1 = alpha * rem[1].unwrap_or(f64::NAN);
+            let x2 = alpha * rem[2].unwrap_or(f64::NAN);
+            let p1 = b1 * x0 + x1;
+            let p2 = b1 * p1 + x2;
+            out.extend_from_slice(&[
+                finite(b1 * acc + x0),
+                finite(b2 * acc + p1),
+                finite(b3 * acc + p2),
+            ]);
+        }
     }
     out
 }
@@ -1244,5 +1851,130 @@ mod tests {
             std_dev(&[2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]).unwrap(),
             2.0,
         );
+    }
+
+    #[test]
+    fn rolling_bollinger_stddev_wma_hma_match_exact_value_over_long_series() {
+        // 700 bars crosses multiple 256-bar rebases, includes large prices (~1e6),
+        // flat runs, oscillations, and interior NaN gaps.
+        let mut s = Vec::with_capacity(700);
+        for i in 0..700 {
+            let p = if i == 310 || i == 600 {
+                f64::NAN
+            } else if (400..440).contains(&i) {
+                1_000_000.0
+            } else {
+                1_000_000.0 + (i as f64) * 1.3 + ((i as f64) * 0.27).sin() * 25.0
+            };
+            s.push(test_util::bar(p, p + 2.0, p - 2.0, p, 1_000 + (i as u64) * 7));
+        }
+
+        let bb20 = Bollinger::new(20, 2.0);
+        let h_bb = bb20.history(&Series::new(&s));
+        for i in 0..s.len() {
+            match (h_bb[i], bb20.value(&s[..=i])) {
+                (Some(a), Some(b)) => {
+                    assert!((a.middle - b.middle).abs() <= 1e-6 * b.middle.abs().max(1.0), "bb mid bar {i}");
+                    assert!((a.upper - b.upper).abs() <= 1e-6 * b.upper.abs().max(1.0), "bb up bar {i}");
+                    assert!((a.lower - b.lower).abs() <= 1e-6 * b.lower.abs().max(1.0), "bb lo bar {i}");
+                }
+                (a, b) => assert_eq!(a, b, "bb bar {i}"),
+            }
+        }
+
+        let sd20 = StdDev::new(20);
+        let h_sd = sd20.history(&Series::new(&s));
+        for i in 0..s.len() {
+            match (h_sd[i], sd20.value(&s[..=i])) {
+                (Some(a), Some(b)) => {
+                    assert!((a - b).abs() <= 1e-6 * b.abs().max(1.0), "sd bar {i}: {a} != {b}");
+                }
+                (a, b) => assert_eq!(a, b, "sd bar {i}"),
+            }
+        }
+
+        let wma20 = Wma::new(20);
+        let h_wma = wma20.history(&Series::new(&s));
+        for i in 0..s.len() {
+            match (h_wma[i], wma20.value(&s[..=i])) {
+                (Some(a), Some(b)) => {
+                    assert!((a - b).abs() <= 1e-6 * b.abs().max(1.0), "wma bar {i}: {a} != {b}");
+                }
+                (a, b) => assert_eq!(a, b, "wma bar {i}"),
+            }
+        }
+
+        let hma16 = Hma::new(16);
+        let h_hma = hma16.history(&Series::new(&s));
+        for i in (0..s.len()).step_by(17) {
+            match (h_hma[i], hma16.value(&s[..=i])) {
+                (Some(a), Some(b)) => {
+                    assert!((a - b).abs() <= 1e-5 * b.abs().max(1.0), "hma bar {i}: {a} != {b}");
+                }
+                (a, b) => assert_eq!(a, b, "hma bar {i}"),
+            }
+        }
+    }
+
+    #[test]
+    fn constant_signal_fast_paths_match_unprepared_compute() {
+        use crate::rule::Rule;
+        let mut s = sample();
+        // Inject a NaN bar to test NaN-handling in branchless signal packers.
+        s.push(test_util::bar(f64::NAN, f64::NAN, f64::NAN, f64::NAN, 100));
+        s.extend(sample());
+
+        fn verify_rule<R: Rule>(rule: R, bars: &[Bar]) {
+            let mut state = R::State::default();
+            rule.prepare(&Series::new(bars), &mut state);
+            for i in 0..bars.len() {
+                let prepared = rule.known(&state, i).unwrap();
+                // Compare against un-prepared state (forces `compute()`).
+                let mut fresh = R::State::default();
+                let mut config = crate::backtest::Config::new(
+                    ["A"],
+                    crate::backtest::config::Fee(crate::backtest::config::FeeKind::Constant(0.0)),
+                    crate::backtest::config::DateRange::new(
+                        time::macros::datetime!(2020-01-01 0:00 UTC),
+                        time::macros::datetime!(2021-01-01 0:00 UTC),
+                    )
+                    .unwrap(),
+                    crate::data::Interval::D1,
+                );
+                let _ = &mut config;
+                let data = vec![bars.to_vec()];
+                let cursors = vec![i + 1];
+                let fx = vec![Some(1.0)];
+                let portfolio = crate::portfolio::Portfolio::new(1_000.0, 1);
+                let slot = crate::backtest::ctx::SlotView {
+                    timestamp: 0,
+                    config: &config,
+                    fx: &fx,
+                    data: &data,
+                    cursors: &cursors,
+                    aligned_cursor: i + 1,
+                    portfolio: &portfolio,
+                    pending: &[],
+                };
+                let view = crate::backtest::ctx::View::new(
+                    &slot,
+                    crate::backtest::config::TickerId(0),
+                    &bars[..=i],
+                    false,
+                );
+                assert_eq!(prepared, rule.holds(&view, &mut fresh), "bar {i}");
+            }
+        }
+
+        verify_rule(Rsi::new(7).above(50.0), &s);
+        verify_rule(Rsi::new(7).below(45.0), &s);
+        verify_rule(Rsi::new(7).crosses_above(50.0), &s);
+        verify_rule(Rsi::new(7).crosses_below(50.0), &s);
+        verify_rule(50.0.above(Rsi::new(7)), &s);
+        verify_rule(50.0.below(Rsi::new(7)), &s);
+        verify_rule(50.0.crosses_above(Rsi::new(7)), &s);
+        verify_rule(50.0.crosses_below(Rsi::new(7)), &s);
+        verify_rule(Rsi::new(7).above(f64::NAN), &s);
+        verify_rule(f64::NAN.below(Rsi::new(7)), &s);
     }
 }

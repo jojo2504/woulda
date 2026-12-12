@@ -194,23 +194,41 @@ impl_bar_data!(Bar, [
 ]);
 
 impl Bar {
-    /// Checks the prices of one bar.
+    /// Checks the prices of one bar. Fast path checks all invariants in one
+    /// branch; cold path diagnoses the exact [`DataIssue`].
+    #[inline]
     fn check(&self) -> Result<(), DataIssue> {
+        let (o, h, l, c, a) = (self.open, self.high, self.low, self.close, self.adjclose);
+        // If l > 0 and l <= o <= h and l <= c <= h and h < INF and 0 < a < INF,
+        // all five prices are finite and positive (NaN fails every comparison)
+        // and high >= low with open/close in [low, high].
+        if l > 0.0
+            && l <= o
+            && o <= h
+            && l <= c
+            && c <= h
+            && h < f64::INFINITY
+            && a > 0.0
+            && a < f64::INFINITY
+        {
+            return Ok(());
+        }
+        Err(self.diagnose_issue())
+    }
+
+    #[cold]
+    fn diagnose_issue(&self) -> DataIssue {
         let prices = [self.open, self.high, self.low, self.close, self.adjclose];
         if prices.iter().any(|p| !p.is_finite()) {
-            return Err(DataIssue::NonFinite);
+            return DataIssue::NonFinite;
         }
         if prices.iter().any(|&p| p <= 0.0) {
-            return Err(DataIssue::NonPositive);
+            return DataIssue::NonPositive;
         }
         if self.high < self.low {
-            return Err(DataIssue::HighBelowLow);
+            return DataIssue::HighBelowLow;
         }
-        let inside = |p: f64| self.low <= p && p <= self.high;
-        if !inside(self.open) || !inside(self.close) {
-            return Err(DataIssue::OutsideRange);
-        }
-        Ok(())
+        DataIssue::OutsideRange
     }
 }
 
@@ -281,6 +299,137 @@ pub(crate) struct Window {
 /// Bars kept for a run, and the bars dropped as bad under the lenient policy.
 pub(crate) type Prepared = (Vec<Bar>, Vec<(i64, DataIssue)>);
 
+/// Snaps, filters, and checks sortedness in a single pass with a compile-time
+/// constant interval length `LEN` and weekly `ORIGIN` so LLVM lowers
+/// `div_euclid` to multiply-shift instead of a slow 64-bit `idiv`.
+#[inline]
+fn snap_and_filter<const LEN: i64, const ORIGIN: i64, const USE_OFFSET: bool>(
+    bars: &[Bar],
+    offset: i64,
+    window: Window,
+    lenient: bool,
+) -> Result<(Vec<Bar>, Vec<(i64, DataIssue)>, bool), (i64, DataIssue)> {
+    if window.now < i64::MIN + LEN {
+        return Ok((Vec::new(), Vec::new(), true));
+    }
+    let max_slot_excl = if window.now <= i64::MAX - LEN {
+        window.end.min(window.now.saturating_sub(LEN).saturating_add(1))
+    } else {
+        window.end
+    };
+    if max_slot_excl <= window.load_start {
+        return Ok((Vec::new(), Vec::new(), true));
+    }
+    let range_span = max_slot_excl.wrapping_sub(window.load_start) as u64;
+    let mut kept = Vec::with_capacity(bars.len());
+    let mut prev_slot = i64::MIN;
+    // Fast path: while strictly sorted, validate on the fly so already-clean
+    // data finishes in a single pass with no sort and no second pass.
+    let mut warnings = Vec::new();
+    for (idx, b) in bars.iter().enumerate() {
+        let orig = b.timestamp;
+        let shifted = if USE_OFFSET {
+            orig.saturating_add(offset)
+        } else {
+            orig
+        };
+        let slot = if ORIGIN == 0 {
+            if shifted >= 0 {
+                // Unsigned multiply-shift division avoids signed Euclidean fixup.
+                ((shifted as u64) / (LEN as u64) * (LEN as u64)) as i64
+            } else {
+                shifted.div_euclid(LEN) * LEN
+            }
+        } else {
+            let delta = shifted - ORIGIN;
+            if delta >= 0 {
+                ((delta as u64) / (LEN as u64) * (LEN as u64)) as i64 + ORIGIN
+            } else {
+                delta.div_euclid(LEN) * LEN + ORIGIN
+            }
+        };
+        if (slot.wrapping_sub(window.load_start) as u64) >= range_span {
+            continue;
+        }
+        let snapped = Bar {
+            timestamp: slot,
+            known_at: orig.saturating_add(LEN),
+            ..*b
+        };
+        if !kept.is_empty() && slot <= prev_slot {
+            // Out of order or duplicate: switch to generic sort+validate path.
+            if !warnings.is_empty() {
+                // Lenient already dropped an earlier invalid bar; rebuild from
+                // scratch to preserve exact warning order after sorting.
+                kept.clear();
+                warnings.clear();
+                for b2 in bars {
+                    let o2 = b2.timestamp;
+                    let sh2 = if USE_OFFSET {
+                        o2.saturating_add(offset)
+                    } else {
+                        o2
+                    };
+                    let s2 = if ORIGIN == 0 {
+                        sh2.div_euclid(LEN) * LEN
+                    } else {
+                        (sh2 - ORIGIN).div_euclid(LEN) * LEN + ORIGIN
+                    };
+                    if s2 >= window.load_start
+                        && s2 < window.end
+                        && s2.saturating_add(LEN) <= window.now
+                    {
+                        kept.push(Bar {
+                            timestamp: s2,
+                            known_at: o2.saturating_add(LEN),
+                            ..*b2
+                        });
+                    }
+                }
+                return Ok((kept, warnings, false));
+            }
+            kept.push(snapped);
+            // Finish collecting the rest without checking; sort path handles all.
+            for b2 in &bars[idx + 1..] {
+                let o2 = b2.timestamp;
+                let sh2 = if USE_OFFSET {
+                    o2.saturating_add(offset)
+                } else {
+                    o2
+                };
+                let s2 = if ORIGIN == 0 {
+                    sh2.div_euclid(LEN) * LEN
+                } else {
+                    (sh2 - ORIGIN).div_euclid(LEN) * LEN + ORIGIN
+                };
+                if s2 >= window.load_start
+                    && s2 < window.end
+                    && s2.saturating_add(LEN) <= window.now
+                {
+                    kept.push(Bar {
+                        timestamp: s2,
+                        known_at: o2.saturating_add(LEN),
+                        ..*b2
+                    });
+                }
+            }
+            return Ok((kept, warnings, false));
+        }
+        match snapped.check() {
+            Ok(()) => {
+                prev_slot = slot;
+                kept.push(snapped);
+            }
+            Err(issue) if lenient => {
+                prev_slot = slot;
+                warnings.push((slot, issue));
+            }
+            Err(issue) => return Err((slot, issue)),
+        }
+    }
+    Ok((kept, warnings, true))
+}
+
 /// Prepares one ticker's bars for a run: snaps timestamps to the
 /// `interval` grid, drops unfinished bars and slots outside the window,
 /// sorts, validates, and trims the warm-up. Values are never altered.
@@ -295,50 +444,52 @@ pub(crate) fn prepare(
     lenient: bool,
 ) -> Result<Prepared, (i64, DataIssue)> {
     let len = interval.seconds();
-    // One allocation: snapped copies of the bars inside the window.
-    let mut kept: Vec<Bar> = bars
-        .iter()
-        .map(|b| Bar {
-            timestamp: interval.slot_at(b.timestamp, offset),
-            known_at: b.timestamp.saturating_add(len),
-            ..*b
-        })
-        .filter(|b| {
-            b.timestamp >= window.load_start
-                && b.timestamp < window.end
-                && b.timestamp.saturating_add(len) <= window.now
-        })
-        .collect();
-    // Within a slot, bars whose original timestamp was on the grid come
-    // first, so duplicates keep them (original = known_at - len).
-    kept.sort_by_key(|b| (b.timestamp, b.known_at - len != b.timestamp));
-
-    // Validate and drop duplicates in place.
-    let mut warnings = Vec::new();
-    let mut out = 0;
-    for i in 0..kept.len() {
-        let bar = kept[i];
-        let issue = if out > 0 && kept[out - 1].timestamp == bar.timestamp {
-            Some(DataIssue::Duplicate)
-        } else {
-            bar.check().err()
-        };
-        match issue {
-            None => {
-                kept[out] = bar;
-                out += 1;
-            }
-            Some(issue) if lenient => warnings.push((bar.timestamp, issue)),
-            Some(issue) => return Err((bar.timestamp, issue)),
+    let (mut kept, mut warnings, already_clean) = match interval {
+        Interval::M1 => snap_and_filter::<60, 0, false>(bars, offset, window, lenient)?,
+        Interval::M5 => snap_and_filter::<300, 0, false>(bars, offset, window, lenient)?,
+        Interval::M15 => snap_and_filter::<900, 0, false>(bars, offset, window, lenient)?,
+        Interval::M30 => snap_and_filter::<1_800, 0, false>(bars, offset, window, lenient)?,
+        Interval::H1 => snap_and_filter::<3_600, 0, false>(bars, offset, window, lenient)?,
+        Interval::D1 if offset == 0 => {
+            snap_and_filter::<86_400, 0, false>(bars, 0, window, lenient)?
         }
+        Interval::D1 => snap_and_filter::<86_400, 0, true>(bars, offset, window, lenient)?,
+        Interval::W1 if offset == 0 => {
+            snap_and_filter::<604_800, 345_600, false>(bars, 0, window, lenient)?
+        }
+        Interval::W1 => {
+            snap_and_filter::<604_800, 345_600, true>(bars, offset, window, lenient)?
+        }
+    };
+
+    if !already_clean {
+        // Within a slot, bars whose original timestamp was on the grid come
+        // first, so duplicates keep them (original = known_at - len).
+        kept.sort_by_key(|b| (b.timestamp, b.known_at - len != b.timestamp));
+
+        // Validate and drop duplicates in place.
+        let mut out = 0;
+        for i in 0..kept.len() {
+            let bar = kept[i];
+            let issue = if out > 0 && kept[out - 1].timestamp == bar.timestamp {
+                Some(DataIssue::Duplicate)
+            } else {
+                bar.check().err()
+            };
+            match issue {
+                None => {
+                    kept[out] = bar;
+                    out += 1;
+                }
+                Some(issue) if lenient => warnings.push((bar.timestamp, issue)),
+                Some(issue) => return Err((bar.timestamp, issue)),
+            }
+        }
+        kept.truncate(out);
     }
-    kept.truncate(out);
 
     if let Some(n) = window.warmup_bars {
-        let before = kept
-            .iter()
-            .take_while(|b| b.timestamp < window.start)
-            .count();
+        let before = kept.partition_point(|b| b.timestamp < window.start);
         kept.drain(..before.saturating_sub(n));
     }
     Ok((kept, warnings))
@@ -503,5 +654,32 @@ mod tests {
         };
         let out = strict(bars, w).unwrap();
         assert_eq!(slots(&out), (3..10).map(|d| d * DAY).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn sorted_fast_path_matches_unsorted_and_handles_negative_timestamps() {
+        for interval in [Interval::D1, Interval::W1, Interval::H1, Interval::M5] {
+            let step = interval.seconds();
+            let mut sorted: Vec<Bar> = (-5..15)
+                .map(|d| test_bar(d * step + 120, 10.0, 12.0, 9.0, 11.0))
+                .collect();
+            // Inject one bad bar for lenient check.
+            sorted[7] = test_bar(2 * step + 120, -1.0, 12.0, 9.0, 11.0);
+            let mut reversed = sorted.clone();
+            reversed.reverse();
+
+            let w = Window {
+                load_start: -10 * step,
+                start: -10 * step,
+                end: 20 * step,
+                warmup_bars: None,
+                now: 30 * step,
+            };
+            for offset in [0, 10 * 3_600, -5 * 3_600] {
+                let a = prepare(&sorted, interval, offset, w, true).unwrap();
+                let b = prepare(&reversed, interval, offset, w, true).unwrap();
+                assert_eq!(a, b, "mismatch for {interval:?} offset {offset}");
+            }
+        }
     }
 }

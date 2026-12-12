@@ -1,7 +1,7 @@
 //! Force index and ease of movement.
 
 use crate::data::{Bar, BarData};
-use crate::indicator::{Indicator, Series, defined, ema_series, finite, last_n, mean};
+use crate::indicator::{Indicator, Series, ema_series, finite, last_n, mean};
 use crate::indicator::{pad, tail_of};
 
 /// Force index: EMA of `(close - prev close) * volume`.
@@ -47,11 +47,11 @@ impl Indicator for ForceIndex {
     }
 
     fn history(&self, series: &Series<'_>) -> Vec<Option<f64>> {
-        let raw: Vec<Option<f64>> = series
+        let raw: Vec<f64> = series
             .windows(2)
-            .map(|w| Some((w[1].close() - w[0].close()) * w[1].volume() as f64))
+            .map(|w| (w[1].close() - w[0].close()) * w[1].volume() as f64)
             .collect();
-        let force = ema_series(&defined(&raw), self.period);
+        let force = ema_series(&raw, self.period);
         pad(series.len(), force.into_iter().map(finite))
     }
 }
@@ -101,15 +101,40 @@ impl Indicator for EaseOfMovement {
     fn value(&self, series: &[Bar]) -> Option<f64> {
         let window = last_n(series, self.period + 1)?;
         let median = |b: &Bar| (b.high() + b.low()) / 2.0;
-        let raw: Vec<f64> = window
-            .windows(2)
-            .map(|w| {
-                let b = &w[1];
+        let mut raw = Vec::with_capacity(self.period);
+        for w in window.windows(2) {
+            let b = &w[1];
+            raw.push(
                 self.divisor * (median(b) - median(&w[0])) * (b.high() - b.low())
-                    / b.volume() as f64
-            })
-            .collect();
+                    / b.volume() as f64,
+            );
+        }
         finite(mean(&raw)?)
+    }
+
+    /// Precomputes raw ease-of-movement once (eliminating per-bar allocations
+    /// and redundant divisions while remaining bit-exact with `value`).
+    fn history(&self, series: &Series<'_>) -> Vec<Option<f64>> {
+        let n = series.len();
+        let p = self.period;
+        if n <= p {
+            return vec![None; n];
+        }
+        let median = |b: &Bar| (b.high() + b.low()) / 2.0;
+        let mut raw = Vec::with_capacity(n - 1);
+        for w in series.windows(2) {
+            let b = &w[1];
+            raw.push(
+                self.divisor * (median(b) - median(&w[0])) * (b.high() - b.low())
+                    / b.volume() as f64,
+            );
+        }
+        let mut out = Vec::with_capacity(n);
+        out.resize(p, None);
+        for i in p..n {
+            out.push(mean(&raw[i - p..i]).and_then(finite));
+        }
+        out
     }
 }
 

@@ -1,7 +1,7 @@
 //! Awesome oscillator.
 
 use crate::data::Bar;
-use crate::indicator::{Indicator, Source, finite, last_n, mean};
+use crate::indicator::{Indicator, Series, Source, finite, last_n, mean};
 
 /// Awesome oscillator: `SMA(median, fast) - SMA(median, slow)`, with
 /// `median = (high + low) / 2`.
@@ -46,6 +46,27 @@ impl Indicator for AwesomeOscillator {
         let median = Source::Median.values(last_n(series, self.slow)?);
         let fast = mean(&median[self.slow - self.fast..])?;
         finite(fast - mean(&median)?)
+    }
+
+    /// Precomputes medians once, eliminating per-bar Vec allocations while
+    /// remaining bit-exact with `value`.
+    fn history(&self, series: &Series<'_>) -> Vec<Option<f64>> {
+        let n = series.len();
+        if n < self.slow {
+            return vec![None; n];
+        }
+        let medians = Source::Median.values(series);
+        let mut out = Vec::with_capacity(n);
+        out.resize(self.slow - 1, None);
+        for i in (self.slow - 1)..n {
+            let win = &medians[i + 1 - self.slow..=i];
+            out.push(
+                mean(&win[self.slow - self.fast..])
+                    .zip(mean(win))
+                    .and_then(|(f, s)| finite(f - s)),
+            );
+        }
+        out
     }
 }
 

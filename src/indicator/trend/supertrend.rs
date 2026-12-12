@@ -2,7 +2,7 @@
 
 use crate::data::{Bar, BarData};
 use crate::indicator::Series;
-use crate::indicator::{Indicator, tail_of, true_ranges, wilder_series};
+use crate::indicator::{Indicator, tail_of};
 
 /// SuperTrend: a trailing line `multiplier` ATRs from the median price,
 /// below the price in an uptrend and above it in a downtrend. The trend
@@ -63,27 +63,59 @@ impl Indicator for Supertrend {
         tail_of(&self.history(&Series::new(series)), n)
     }
 
-    // Each band depends on the previous one: compute every bar in one pass.
+    // Each band depends on the previous one: compute ATR and SuperTrend in
+    // one fused streaming pass with zero intermediate allocations.
     fn history(&self, series: &Series<'_>) -> Vec<Option<SupertrendOutput>> {
-        let atr = wilder_series(&true_ranges(series), self.period);
-        let mut out = vec![None; series.len()];
+        let len = series.len();
+        let p = self.period;
+        let mut out = vec![None; len];
+        if len < p {
+            return out;
+        }
+        let b0 = &series[0];
+        let mut sum_tr = if b0.high().is_finite() && b0.low().is_finite() {
+            b0.high() - b0.low()
+        } else {
+            f64::NAN
+        };
+        let mut prev_c = b0.close();
+        for b in &series[1..p] {
+            let (h, l) = (b.high(), b.low());
+            let tr = if h.is_finite() && l.is_finite() && prev_c.is_finite() {
+                (h - l).max((h - prev_c).abs()).max((l - prev_c).abs())
+            } else {
+                f64::NAN
+            };
+            sum_tr += tr;
+            prev_c = b.close();
+        }
+        let alpha = 1.0 / p as f64;
+        let b1 = 1.0 - alpha;
+        let mut atr = sum_tr * alpha;
+
         // (lower, upper, uptrend, close) of the previous bar.
         let mut prev: Option<(f64, f64, bool, f64)> = None;
-        for (j, atr) in atr.into_iter().enumerate() {
-            let i = j + self.period - 1;
+        for i in (p - 1)..len {
             let bar = &series[i];
+            if i >= p {
+                let (h, l) = (bar.high(), bar.low());
+                let tr = if h.is_finite() && l.is_finite() && prev_c.is_finite() {
+                    (h - l).max((h - prev_c).abs()).max((l - prev_c).abs())
+                } else {
+                    f64::NAN
+                };
+                atr = b1 * atr + alpha * tr;
+                prev_c = bar.close();
+            }
             let (close, mid) = (bar.close(), (bar.high() + bar.low()) / 2.0);
             let mut lower = mid - self.multiplier * atr;
             let mut upper = mid + self.multiplier * atr;
-            if ![lower, upper, close].iter().all(|v| v.is_finite()) {
-                // A bad bar breaks the chain: every later value is `None`.
+            if !(lower.is_finite() && upper.is_finite() && close.is_finite()) {
                 break;
             }
             let uptrend = match prev {
                 None => false,
                 Some((prev_lower, prev_upper, prev_up, prev_close)) => {
-                    // A band only moves toward the price, unless the
-                    // previous close broke through it.
                     if lower < prev_lower && prev_close >= prev_lower {
                         lower = prev_lower;
                     }

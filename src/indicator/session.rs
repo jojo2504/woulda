@@ -150,6 +150,41 @@ impl<I> Daily<I> {
     }
 }
 
+/// Single-day session cache for sequential intraday scans: consecutive bars
+/// in the same regular session hit in two integer comparisons instead of
+/// repeating timezone conversions and holiday lookups.
+struct RegularCache<'a> {
+    session: &'a Session,
+    secs: i64,
+    cached: Option<(Date, Hours)>,
+}
+
+impl<'a> RegularCache<'a> {
+    #[inline]
+    fn new(session: &'a Session, interval: Interval) -> Self {
+        Self {
+            session,
+            secs: interval.seconds(),
+            cached: None,
+        }
+    }
+
+    #[inline]
+    fn get(&mut self, ts: i64) -> Option<(Date, Hours)> {
+        let end = ts.saturating_add(self.secs);
+        if let Some((date, hours)) = self.cached
+            && hours.open <= ts
+            && end <= hours.close
+        {
+            return Some((date, hours));
+        }
+        let date = self.session.local_date(ts);
+        let hours = self.session.hours(date)?;
+        self.cached = Some((date, hours));
+        (hours.open <= ts && end <= hours.close).then_some((date, hours))
+    }
+}
+
 /// Daily bars from the regular-session bars of `bars`, and for each bar of
 /// `bars` the index of the last daily bar whose session closed at or before
 /// that bar's start (`None` before the first close).
@@ -163,8 +198,9 @@ pub fn daily_bars(
 ) -> (Vec<Bar>, Vec<Option<usize>>) {
     // Date and close of each daily bar, and the bar being built.
     let mut days: Vec<(Date, i64, DayBar)> = Vec::new();
+    let mut cache = RegularCache::new(session, interval);
     for bar in bars {
-        let Some((date, hours)) = regular(session, interval, bar.timestamp()) else {
+        let Some((date, hours)) = cache.get(bar.timestamp()) else {
             continue;
         };
         match days.last_mut() {
@@ -285,7 +321,15 @@ impl Indicator for MinutesSinceOpen {
     }
 
     fn history(&self, series: &Series<'_>) -> Vec<Option<f64>> {
-        series.iter().map(|b| self.at(b.timestamp())).collect()
+        let mut cache = RegularCache::new(&self.session, self.interval);
+        series
+            .iter()
+            .map(|b| {
+                let ts = b.timestamp();
+                let (_, hours) = cache.get(ts)?;
+                Some((ts - hours.open) as f64 / 60.0)
+            })
+            .collect()
     }
 }
 
@@ -302,7 +346,17 @@ impl Indicator for MinutesToClose {
     }
 
     fn history(&self, series: &Series<'_>) -> Vec<Option<f64>> {
-        series.iter().map(|b| self.at(b.timestamp())).collect()
+        let mut cache = RegularCache::new(&self.session, self.interval);
+        let secs = self.interval.seconds();
+        series
+            .iter()
+            .map(|b| {
+                let ts = b.timestamp();
+                let (_, hours) = cache.get(ts)?;
+                let end = ts.saturating_add(secs);
+                Some((hours.close - end) as f64 / 60.0)
+            })
+            .collect()
     }
 }
 
@@ -319,10 +373,11 @@ impl Indicator for SessionBar {
 
     fn history(&self, series: &Series<'_>) -> Vec<Option<f64>> {
         let mut out = Vec::with_capacity(series.len());
+        let mut cache = RegularCache::new(&self.session, self.interval);
         let mut day: Option<Date> = None;
         let mut count = 0u32;
         for bar in series.iter() {
-            let Some((date, _)) = regular(&self.session, self.interval, bar.timestamp()) else {
+            let Some((date, _)) = cache.get(bar.timestamp()) else {
                 out.push(None);
                 continue;
             };
@@ -350,13 +405,14 @@ impl Indicator for SessionLevels {
 
     fn history(&self, series: &Series<'_>) -> Vec<Option<Levels>> {
         let mut out = Vec::with_capacity(series.len());
+        let mut cache = RegularCache::new(&self.session, self.interval);
         let mut day: Option<Date> = None;
         let (mut open, mut high, mut low) = (0.0, 0.0, 0.0);
         // Sum of typical price times volume, total volume, sum of typical
         // prices and their count (for the zero-volume fallback).
         let (mut pv, mut vol, mut tp_sum, mut n) = (0.0f64, 0.0f64, 0.0f64, 0u32);
         for bar in series.iter() {
-            let Some((date, _)) = regular(&self.session, self.interval, bar.timestamp()) else {
+            let Some((date, _)) = cache.get(bar.timestamp()) else {
                 out.push(None);
                 continue;
             };
@@ -407,10 +463,11 @@ impl Indicator for OpeningRange {
 
     fn history(&self, series: &Series<'_>) -> Vec<Option<Range>> {
         let mut out = Vec::with_capacity(series.len());
+        let mut cache = RegularCache::new(&self.session, self.interval);
         let mut day: Option<Date> = None;
         let mut range: Option<Range> = None;
         for bar in series.iter() {
-            let Some((date, hours)) = regular(&self.session, self.interval, bar.timestamp()) else {
+            let Some((date, hours)) = cache.get(bar.timestamp()) else {
                 out.push(None);
                 continue;
             };

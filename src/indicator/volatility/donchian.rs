@@ -1,7 +1,9 @@
 //! Donchian Channels.
 
+use std::collections::VecDeque;
+
 use crate::data::{Bar, BarData};
-use crate::indicator::{Bands, Indicator, finite, last_n};
+use crate::indicator::{Bands, Indicator, Series, finite, last_n};
 
 /// Donchian Channels: highest high and lowest low of the last `period` bars.
 ///
@@ -51,6 +53,56 @@ impl Indicator for Donchian {
             middle: finite((upper + lower) / 2.0)?,
             lower,
         })
+    }
+
+    /// O(n) single pass via two monotonic deques (bit-exact with `value`).
+    fn history(&self, series: &Series<'_>) -> Vec<Option<Bands>> {
+        let n = series.len();
+        let p = self.period;
+        if n < p {
+            return vec![None; n];
+        }
+        let mut out = Vec::with_capacity(n);
+        let mut hi_q: VecDeque<(usize, f64)> = VecDeque::with_capacity(p);
+        let mut lo_q: VecDeque<(usize, f64)> = VecDeque::with_capacity(p);
+        let mut bad_run = 0usize;
+        for (i, b) in series.iter().enumerate() {
+            let (h, l) = (b.high(), b.low());
+            if h.is_finite() && l.is_finite() {
+                while hi_q.back().is_some_and(|&(_, v)| v <= h) {
+                    hi_q.pop_back();
+                }
+                hi_q.push_back((i, h));
+                while lo_q.back().is_some_and(|&(_, v)| v >= l) {
+                    lo_q.pop_back();
+                }
+                lo_q.push_back((i, l));
+                bad_run += 1;
+            } else {
+                hi_q.clear();
+                lo_q.clear();
+                bad_run = 0;
+            }
+            let start = (i + 1).saturating_sub(p);
+            while hi_q.front().is_some_and(|&(j, _)| j < start) {
+                hi_q.pop_front();
+            }
+            while lo_q.front().is_some_and(|&(j, _)| j < start) {
+                lo_q.pop_front();
+            }
+            if bad_run >= p {
+                let upper = hi_q.front().unwrap().1;
+                let lower = lo_q.front().unwrap().1;
+                out.push(finite((upper + lower) / 2.0).map(|middle| Bands {
+                    upper,
+                    middle,
+                    lower,
+                }));
+            } else {
+                out.push(None);
+            }
+        }
+        out
     }
 }
 

@@ -152,8 +152,14 @@ impl<R: Rule> Rule for HeldFor<R> {
         self.inner.tickers(out);
     }
 
+    #[inline]
     fn known(&self, state: &Self::State, i: usize) -> Option<bool> {
         state.flags.as_ref()?.get(i)
+    }
+
+    #[inline]
+    fn __known_word(&self, state: &Self::State, word_idx: usize) -> Option<u64> {
+        state.flags.as_ref()?.word_at(word_idx)
     }
 }
 
@@ -196,8 +202,14 @@ impl<R: Rule> Rule for Within<R> {
         self.inner.tickers(out);
     }
 
+    #[inline]
     fn known(&self, state: &Self::State, i: usize) -> Option<bool> {
         state.flags.as_ref()?.get(i)
+    }
+
+    #[inline]
+    fn __known_word(&self, state: &Self::State, word_idx: usize) -> Option<u64> {
+        state.flags.as_ref()?.word_at(word_idx)
     }
 }
 
@@ -240,8 +252,14 @@ impl<A: Rule, B: Rule> Rule for Latch<A, B> {
         self.reset.tickers(out);
     }
 
+    #[inline]
     fn known(&self, state: &Self::State, i: usize) -> Option<bool> {
         state.flags.as_ref()?.get(i)
+    }
+
+    #[inline]
+    fn __known_word(&self, state: &Self::State, word_idx: usize) -> Option<u64> {
+        state.flags.as_ref()?.word_at(word_idx)
     }
 }
 

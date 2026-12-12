@@ -44,9 +44,9 @@ use yahoo_finance_api::{YahooConnector, YahooError};
 pub use crate::backtest::ctx::{Ctx, View};
 
 use crate::backtest::config::{Config, DataPolicy, EntryTiebreak, Rate, TickerId, Warmup};
-use crate::backtest::ctx::Action;
+use crate::backtest::ctx::{Action, SlotView};
 use crate::backtest::errors::SetupError;
-use crate::backtest::fill::{Attempt, Legs, Pending};
+use crate::backtest::fill::{Attempt, Legs, NO_LEGS, Pending};
 use crate::backtest::margin::{self, Totals};
 use crate::backtest::order::{Fill, Order, OrderId, Side, TimeInForce, Unfilled, UnfilledReason};
 #[cfg(feature = "yahoo")]
@@ -73,8 +73,7 @@ type SubBars = Vec<(i64, Bar)>;
 /// One ticker's finer bar on a margin path: (ticker, open, worst, close).
 type Step = (usize, f64, f64, f64);
 
-/// One ticker's bars and corporate actions after validation, and the
-/// bars dropped.
+/// One ticker's bars, corporate actions after validation, and the bars dropped.
 type Checked = (Vec<Bar>, Vec<CorporateAction>, Vec<DataWarning>);
 
 /// Validated data of every ticker, shared by every run of a sweep.
@@ -84,9 +83,13 @@ struct Prepared {
     warnings: Vec<DataWarning>,
     /// Every slot any ticker has a bar on.
     timeline: Vec<i64>,
-    /// Closes of each ticker, side by side: valuing positions reads 8 bytes
-    /// per bar instead of a whole bar.
-    closes: Vec<Vec<f64>>,
+    /// When all tickers share the exact timeline (`aligned`), closes laid out
+    /// slot-major (`slot_closes[slot * n + k]`) so marking a slot streams
+    /// contiguous memory instead of striding across `n` separate allocations.
+    slot_closes: Vec<f64>,
+    /// Same slot-major layout for opens (`slot_opens[slot * n + k]`), so
+    /// market fills read 8 bytes from L1 instead of a 64-byte `Bar`.
+    slot_opens: Vec<f64>,
     /// Finer bars of each ticker (empty without intrabar data).
     intrabar: Vec<SubBars>,
 }
@@ -248,7 +251,7 @@ impl<R: Payable> Engine<R> {
     /// unusable.
     pub fn run(&self) -> Result<BacktestResult, SetupError> {
         check_rule(&self.inputs.config, &self.rule)?;
-        let prepared = self.inputs.prepare_data(false)?;
+        let prepared = self.inputs.prepare_data(false, false)?;
         let memos = memos(prepared.data.len());
         let market = Market::new(&self.inputs.config.ticker, &prepared.data).with_memos(&memos);
         let states = (0..prepared.data.len())
@@ -286,7 +289,9 @@ impl<R: Payable> Engine<R> {
         use rayon::prelude::*;
 
         check_rule(&self.inputs.config, &self.rule)?;
-        let prepared = self.inputs.prepare_data(true)?;
+        // Parallel transpose pays off once ticker working sets exceed L1d.
+        let transpose = self.inputs.data.len() >= 32;
+        let prepared = self.inputs.prepare_data(true, transpose)?;
         let memos = memos(prepared.data.len());
         let market = Market::new(&self.inputs.config.ticker, &prepared.data).with_memos(&memos);
         let states = (0..prepared.data.len())
@@ -327,7 +332,10 @@ impl<R: Payable> Engine<R> {
         Q::State: Send,
         F: Fn(&P) -> Q + Sync,
     {
-        self.sweep_with(params, |p, config| (config, build(p)))
+        match self.prepare() {
+            Ok(data) => data.sweep(params, build),
+            Err(e) => params.iter().map(|_| Err(e.clone())).collect(),
+        }
     }
 
     /// Like [`sweep`](Self::sweep), but each variant can also change the
@@ -376,7 +384,7 @@ impl<R: Payable> Engine<R> {
     ///
     /// A [`SetupError`] if the config or the data is unusable.
     pub fn prepare(&self) -> Result<PreparedData, SetupError> {
-        let prepared = self.inputs.prepare_data(cfg!(feature = "parallel"))?;
+        let prepared = self.inputs.prepare_data(cfg!(feature = "parallel"), true)?;
         let memos = memos(prepared.data.len());
         Ok(PreparedData {
             config: self.inputs.config.clone(),
@@ -468,7 +476,34 @@ impl PreparedData {
         Q::State: Send,
         F: Fn(&P) -> Q + Sync,
     {
-        self.sweep_with(params, |p, config| (config, build(p)))
+        use rayon::prelude::*;
+
+        let market = Market::new(&self.config.ticker, &self.prepared.data).with_memos(&self.memos);
+        let nested_par = params.len() < rayon::current_num_threads();
+        params
+            .par_iter()
+            .map(|param| {
+                let rule = build(param);
+                check_rule(&self.config, &rule)?;
+                let states = if nested_par {
+                    (0..self.prepared.data.len())
+                        .into_par_iter()
+                        .map(|k| prepared_state(&rule, market, k))
+                        .collect()
+                } else {
+                    (0..self.prepared.data.len())
+                        .map(|k| prepared_state(&rule, market, k))
+                        .collect()
+                };
+                Ok(simulate(
+                    &self.config,
+                    &rule,
+                    &self.prepared,
+                    &self.funding,
+                    states,
+                ))
+            })
+            .collect()
     }
 
     /// [`Engine::sweep_with`] on this data.
@@ -487,6 +522,7 @@ impl PreparedData {
         use rayon::prelude::*;
 
         let market = Market::new(&self.config.ticker, &self.prepared.data).with_memos(&self.memos);
+        let nested_par = params.len() < rayon::current_num_threads();
         params
             .par_iter()
             .map(|param| {
@@ -495,12 +531,17 @@ impl PreparedData {
                     return Err(SetupError::SweepChangesData);
                 }
                 check_rule(&config, &rule)?;
-                // Parallel inside each variant too: with fewer variants than
-                // cores, a sequential prepare would bound the whole sweep.
-                let states = (0..self.prepared.data.len())
-                    .into_par_iter()
-                    .map(|k| prepared_state(&rule, market, k))
-                    .collect();
+                // Parallel inside each variant when fewer variants than cores.
+                let states = if nested_par {
+                    (0..self.prepared.data.len())
+                        .into_par_iter()
+                        .map(|k| prepared_state(&rule, market, k))
+                        .collect()
+                } else {
+                    (0..self.prepared.data.len())
+                        .map(|k| prepared_state(&rule, market, k))
+                        .collect()
+                };
                 Ok(simulate(
                     &config,
                     &rule,
@@ -520,15 +561,27 @@ fn check_rule<Q: Payable>(c: &Config, rule: &Q) -> Result<(), SetupError> {
     if c.ticker.is_empty() {
         return Err(SetupError::NoData);
     }
-    for (i, name) in c.ticker.iter().enumerate() {
-        if c.ticker[..i].contains(name) {
-            return Err(SetupError::DuplicateTicker(name));
-        }
-    }
     let mut read = Vec::new();
     rule.tickers(&mut read);
-    if let Some(name) = read.into_iter().find(|t| !c.ticker.contains(t)) {
-        return Err(SetupError::UnknownTicker(name.to_owned()));
+    if c.ticker.len() > 16 {
+        let mut seen = std::collections::HashSet::with_capacity(c.ticker.len());
+        for &name in &c.ticker {
+            if !seen.insert(name) {
+                return Err(SetupError::DuplicateTicker(name));
+            }
+        }
+        if let Some(name) = read.into_iter().find(|t| !seen.contains(t)) {
+            return Err(SetupError::UnknownTicker(name.to_owned()));
+        }
+    } else {
+        for (i, name) in c.ticker.iter().enumerate() {
+            if c.ticker[..i].contains(name) {
+                return Err(SetupError::DuplicateTicker(name));
+            }
+        }
+        if let Some(name) = read.into_iter().find(|t| !c.ticker.contains(t)) {
+            return Err(SetupError::UnknownTicker(name.to_owned()));
+        }
     }
     for &currency in &c.currency {
         if currency != c.base_currency && !c.fx.iter().any(|(fx, _)| *fx == currency) {
@@ -540,8 +593,9 @@ fn check_rule<Q: Payable>(c: &Config, rule: &Q) -> Result<(), SetupError> {
 
 impl Inputs {
     /// Validates every ticker, in parallel if asked. The error is the
-    /// first in config order either way.
-    fn prepare_data(&self, parallel: bool) -> Result<Prepared, SetupError> {
+    /// first in config order either way. Builds slot-major close/open arrays
+    /// only when `transpose` is set (amortized across sweeps).
+    fn prepare_data(&self, parallel: bool, transpose: bool) -> Result<Prepared, SetupError> {
         let n = self.data.len();
         #[cfg(feature = "parallel")]
         let checked: Vec<_> = if parallel {
@@ -560,19 +614,82 @@ impl Inputs {
             actions: Vec::with_capacity(n),
             warnings: Vec::new(),
             timeline: Vec::new(),
-            closes: Vec::with_capacity(n),
+            slot_closes: Vec::new(),
+            slot_opens: Vec::new(),
             intrabar: Vec::new(),
         };
         for result in checked {
             let (bars, actions, warnings) = result?;
-            prepared
-                .closes
-                .push(bars.iter().map(BarData::close).collect());
             prepared.data.push(bars);
             prepared.actions.push(actions);
             prepared.warnings.extend(warnings);
         }
         prepared.timeline = timeline(&prepared.data);
+        let t_len = prepared.timeline.len();
+        if transpose && n > 0 && t_len > 0 && prepared.data.iter().all(|b| b.len() == t_len) {
+            let mut slot_closes = vec![0.0; t_len * n];
+            let mut slot_opens = vec![0.0; t_len * n];
+            // Cache-friendly tiled transpose: keeps both reads and writes in L1/L2.
+            const S_TILE: usize = 64;
+            const K_TILE: usize = 16;
+            #[cfg(feature = "parallel")]
+            if parallel && t_len >= S_TILE * 2 {
+                use rayon::prelude::*;
+                let data_ref = &prepared.data;
+                slot_closes
+                    .par_chunks_mut(S_TILE * n)
+                    .zip(slot_opens.par_chunks_mut(S_TILE * n))
+                    .enumerate()
+                    .for_each(|(tile_idx, (c_chunk, o_chunk))| {
+                        let s0 = tile_idx * S_TILE;
+                        let rows = c_chunk.len() / n;
+                        for k0 in (0..n).step_by(K_TILE) {
+                            let k_end = (k0 + K_TILE).min(n);
+                            for rs in 0..rows {
+                                let s = s0 + rs;
+                                let row = rs * n;
+                                for k in k0..k_end {
+                                    let bar = &data_ref[k][s];
+                                    c_chunk[row + k] = bar.close();
+                                    o_chunk[row + k] = bar.open();
+                                }
+                            }
+                        }
+                    });
+            } else {
+                for s0 in (0..t_len).step_by(S_TILE) {
+                    let s_end = (s0 + S_TILE).min(t_len);
+                    for k0 in (0..n).step_by(K_TILE) {
+                        let k_end = (k0 + K_TILE).min(n);
+                        for s in s0..s_end {
+                            let row = s * n;
+                            for k in k0..k_end {
+                                let bar = &prepared.data[k][s];
+                                slot_closes[row + k] = bar.close();
+                                slot_opens[row + k] = bar.open();
+                            }
+                        }
+                    }
+                }
+            }
+            #[cfg(not(feature = "parallel"))]
+            for s0 in (0..t_len).step_by(S_TILE) {
+                let s_end = (s0 + S_TILE).min(t_len);
+                for k0 in (0..n).step_by(K_TILE) {
+                    let k_end = (k0 + K_TILE).min(n);
+                    for s in s0..s_end {
+                        let row = s * n;
+                        for k in k0..k_end {
+                            let bar = &prepared.data[k][s];
+                            slot_closes[row + k] = bar.close();
+                            slot_opens[row + k] = bar.open();
+                        }
+                    }
+                }
+            }
+            prepared.slot_closes = slot_closes;
+            prepared.slot_opens = slot_opens;
+        }
         prepared.intrabar = (0..n).map(|k| self.sub_bars(k)).collect();
         Ok(prepared)
     }
@@ -635,7 +752,7 @@ impl Inputs {
                 timestamp,
                 issue,
             })?;
-        if !bars.iter().any(|b| b.timestamp() >= window.start) {
+        if bars.last().is_none_or(|b| b.timestamp() < window.start) {
             return Err(SetupError::MissingData(ticker));
         }
         let mut actions = Vec::new();
@@ -681,7 +798,7 @@ fn simulate<Q: Payable>(
 
     let timeline = &prepared.timeline;
 
-    let fx_source = c
+    let fx_source: Vec<Option<usize>> = c
         .currency
         .iter()
         .map(|&cur| {
@@ -691,36 +808,66 @@ fn simulate<Q: Payable>(
             c.ticker.iter().position(|t| t == fx_ticker)
         })
         .collect();
+    let all_base_fx = fx_source.iter().all(Option::is_none);
+    let aligned = data.iter().all(|bars| bars.len() == timeline.len());
+    let has_derivatives = c.instrument.iter().any(|i| i.is_derivative());
+    let has_carry = c.cash_rate != Rate::Fixed(0.0)
+        || c.margin.is_some()
+        || c.margin_rate.is_some();
+    #[cfg(feature = "crypto")]
+    let has_perpetuals = c.instrument.iter().any(|i| i.funding().is_some());
+    let first_traded = timeline.partition_point(|&t| t < start);
+    let equity_cap = timeline.len().saturating_sub(first_traded);
     let mut run = Run {
         config: c,
         data,
-        closes: &prepared.closes,
+        slot_closes: &prepared.slot_closes,
+        slot_opens: &prepared.slot_opens,
         actions: &prepared.actions,
         action_cursors: vec![0; n],
         delisted: vec![false; n],
+        any_delisted: false,
         fx_source,
+        all_base_fx,
+        has_derivatives,
         cursors: vec![0; n],
-        active: vec![false; n],
-        aligned: data.iter().all(|bars| bars.len() == timeline.len()),
+        active: vec![aligned; n],
+        aligned,
+        slot_idx: 0,
         portfolio: Portfolio::new(c.initial_cash, n),
+        held_bits: vec![0u64; n.div_ceil(64)],
+        spot_short_count: 0,
         book: Vec::new(),
+        book_simple_market: true,
+        legs_pool: Vec::new(),
+        pending_counts: vec![0u32; n],
         next_id: 0,
         open_trade: vec![None; n],
-        trade_qty: Vec::new(),
         result: BacktestResult {
+            equity_curve: Vec::with_capacity(equity_cap),
             data_warnings: prepared.warnings.clone(),
             ..BacktestResult::default()
         },
         scratch: Scratch::default(),
         no_actions: prepared.actions.iter().all(Vec::is_empty),
         has_margin: margin::has_margin(c),
+        has_carry,
+        #[cfg(feature = "crypto")]
+        has_perpetuals,
         insured: None,
         intrabar: &prepared.intrabar,
         funding,
     };
 
+    let mut fx: Vec<Option<f64>> = vec![Some(1.0); n];
+    let mut kept: Vec<Action> = Vec::new();
+    let mut block_active: [Vec<u32>; 64] = std::array::from_fn(|_| Vec::new());
+    let mut dynamic_tickers: Vec<u32> = Vec::new();
+    let mut current_word: usize = usize::MAX;
+
     let mut last_slot: Option<i64> = None;
-    for &t in timeline {
+    for (slot_idx, &t) in timeline.iter().enumerate() {
+        run.slot_idx = slot_idx;
         run.advance(t);
         if t < start {
             continue; // warm-up
@@ -728,19 +875,30 @@ fn simulate<Q: Payable>(
         let cash_return = if let Some(prev) = last_slot {
             let cr = run.carry(t - prev);
             #[cfg(feature = "crypto")]
-            run.funding(prev, t);
+            if run.has_perpetuals {
+                run.funding(prev, t);
+            }
             cr
         } else {
             0.0
         };
         last_slot = Some(t);
-        run.corporate_actions(t);
-        run.fill(t);
-        let intrabar = run.check_margin_intrabar(t);
-        run.settle(t);
-        run.mark(t);
-        let margin_call = intrabar || run.check_margin(t);
-        let (equity, gross_exposure) = run.portfolio.totals();
+        if !run.no_actions {
+            run.corporate_actions(t);
+        }
+        if !run.book.is_empty() {
+            run.fill(t);
+        }
+        let intrabar = if run.has_margin {
+            run.check_margin_intrabar(t)
+        } else {
+            false
+        };
+        if run.insured.is_some() {
+            run.settle(t);
+        }
+        let (equity, gross_exposure) = run.mark_and_totals(t);
+        let margin_call = intrabar || (run.has_margin && run.check_margin(t));
         run.result.equity_curve.push(EquityPoint {
             timestamp: t,
             equity,
@@ -752,35 +910,187 @@ fn simulate<Q: Payable>(
             continue;
         }
 
-        let fx: Vec<Option<f64>> = (0..n).map(|k| run.fx(k, false)).collect();
-        let mut kept: Vec<Action> = Vec::new();
-        for (k, state) in states.iter_mut().enumerate() {
-            if !run.active[k] || c.reference[k] {
-                continue;
-            }
-            // Nothing can happen on this bar (typically: the entry
-            // conditions fail): skip the call.
-            if rule.idle(state, run.cursors[k] - 1) {
-                continue;
-            }
-            let mut actions = Vec::new();
-            let view = View::new(
-                t,
-                TickerId(k),
-                c,
-                &fx,
-                data,
-                &run.cursors,
-                &run.portfolio,
-                &run.book,
-            );
-            let mut ctx = Ctx::new(view, &mut actions, &mut run.next_id);
-            // A failed or vetoed strategy withdraws this ticker's actions.
-            if let ControlFlow::Continue(()) = rule.execute(&mut ctx, state) {
-                kept.extend(actions);
+        if !run.all_base_fx {
+            for k in 0..n {
+                fx[k] = run.fx(k, false);
             }
         }
-        run.apply(t, kept);
+        kept.clear();
+
+        let aligned_cursor = if run.aligned && !run.any_delisted {
+            slot_idx + 1
+        } else {
+            0
+        };
+        let slot_view = SlotView {
+            timestamp: t,
+            config: c,
+            fx: &fx,
+            data,
+            cursors: &run.cursors,
+            aligned_cursor,
+            portfolio: &run.portfolio,
+            pending: &run.book,
+        };
+        let mut ctx = Ctx::new(
+            View::new(&slot_view, TickerId(0), &[], false),
+            &mut kept,
+            &mut run.next_id,
+        );
+
+        if run.aligned {
+            let word_idx = slot_idx >> 6;
+            if word_idx != current_word {
+                current_word = word_idx;
+                for v in &mut block_active {
+                    v.clear();
+                }
+                dynamic_tickers.clear();
+                let block_len = (timeline.len() - (word_idx << 6)).min(64);
+                let valid_mask = if block_len == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << block_len) - 1
+                };
+                for (k, state) in states.iter().enumerate() {
+                    if c.reference[k] || run.delisted[k] {
+                        continue;
+                    }
+                    match rule.__active_word(state, word_idx) {
+                        Some(mut mask) => {
+                            mask &= valid_mask;
+                            while mask != 0 {
+                                let bit = mask.trailing_zeros() as usize;
+                                block_active[bit].push(k as u32);
+                                mask &= mask - 1;
+                            }
+                        }
+                        None => dynamic_tickers.push(k as u32),
+                    }
+                }
+            }
+            let active_list = &block_active[slot_idx & 63];
+            if dynamic_tickers.is_empty() {
+                for (idx, &k32) in active_list.iter().enumerate() {
+                    let k = k32 as usize;
+                    if run.any_delisted && run.delisted[k] {
+                        continue;
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    if let Some(&nk32) = active_list.get(idx + 2) {
+                        let nk = nk32 as usize;
+                        // Hide L3/DRAM latency on `data[nk][slot_idx]` and `positions[nk]`.
+                        unsafe {
+                            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                            if let Some(bar) = data[nk].get(slot_idx) {
+                                _mm_prefetch((bar as *const Bar).cast::<i8>(), _MM_HINT_T0);
+                            }
+                            let pos = run.portfolio.position(TickerId(nk));
+                            _mm_prefetch(
+                                (pos as *const crate::portfolio::Position).cast::<i8>(),
+                                _MM_HINT_T0,
+                            );
+                        }
+                    }
+                    let own = if aligned_cursor != 0 {
+                        &data[k][..aligned_cursor]
+                    } else {
+                        &data[k][..run.cursors[k]]
+                    };
+                    let mark = ctx.reset_ticker(TickerId(k), own, run.pending_counts[k] > 0);
+                    let state = &mut states[k];
+                    if !matches!(
+                        rule.__execute_active(&mut ctx, state),
+                        ControlFlow::Continue(())
+                    ) {
+                        ctx.truncate_to(mark);
+                    }
+                }
+            } else if active_list.is_empty() {
+                for &k32 in &dynamic_tickers {
+                    let k = k32 as usize;
+                    if run.any_delisted && run.delisted[k] {
+                        continue;
+                    }
+                    let state = &mut states[k];
+                    if rule.idle(state, slot_idx) {
+                        continue;
+                    }
+                    let own = if aligned_cursor != 0 {
+                        &data[k][..aligned_cursor]
+                    } else {
+                        &data[k][..run.cursors[k]]
+                    };
+                    let mark = ctx.reset_ticker(TickerId(k), own, run.pending_counts[k] > 0);
+                    if !matches!(rule.execute(&mut ctx, state), ControlFlow::Continue(())) {
+                        ctx.truncate_to(mark);
+                    }
+                }
+            } else {
+                // Merge both sorted lists in ascending ticker order.
+                let (mut ia, mut id) = (0usize, 0usize);
+                while ia < active_list.len() || id < dynamic_tickers.len() {
+                    let (k, from_active) = match (active_list.get(ia), dynamic_tickers.get(id)) {
+                        (Some(&a), Some(&d)) if a < d => {
+                            ia += 1;
+                            (a as usize, true)
+                        }
+                        (Some(_), Some(&d)) => {
+                            id += 1;
+                            (d as usize, false)
+                        }
+                        (Some(&a), None) => {
+                            ia += 1;
+                            (a as usize, true)
+                        }
+                        (None, Some(&d)) => {
+                            id += 1;
+                            (d as usize, false)
+                        }
+                        (None, None) => break,
+                    };
+                    if run.any_delisted && run.delisted[k] {
+                        continue;
+                    }
+                    let state = &mut states[k];
+                    if !from_active && rule.idle(state, slot_idx) {
+                        continue;
+                    }
+                    let own = if aligned_cursor != 0 {
+                        &data[k][..aligned_cursor]
+                    } else {
+                        &data[k][..run.cursors[k]]
+                    };
+                    let mark = ctx.reset_ticker(TickerId(k), own, run.pending_counts[k] > 0);
+                    let res = if from_active {
+                        rule.__execute_active(&mut ctx, state)
+                    } else {
+                        rule.execute(&mut ctx, state)
+                    };
+                    if !matches!(res, ControlFlow::Continue(())) {
+                        ctx.truncate_to(mark);
+                    }
+                }
+            }
+        } else {
+            for (k, state) in states.iter_mut().enumerate() {
+                if !run.active[k] || c.reference[k] {
+                    continue;
+                }
+                if rule.idle(state, run.cursors[k] - 1) {
+                    continue;
+                }
+                let own = &data[k][..run.cursors[k]];
+                let mark = ctx.reset_ticker(TickerId(k), own, run.pending_counts[k] > 0);
+                if !matches!(rule.execute(&mut ctx, state), ControlFlow::Continue(())) {
+                    ctx.truncate_to(mark);
+                }
+            }
+        }
+        drop(ctx);
+        if !kept.is_empty() {
+            run.apply(t, &mut kept);
+        }
     }
     run.finish()
 }
@@ -801,8 +1111,11 @@ fn prepared_state<Q: Payable>(rule: &Q, market: Market<'_>, k: usize) -> Q::Stat
 /// same slots as the timeline so far (the usual case) cost one comparison
 /// pass.
 fn timeline(data: &[Vec<Bar>]) -> Vec<i64> {
-    let mut timeline: Vec<i64> = Vec::new();
-    for bars in data {
+    let Some((first, rest)) = data.split_first() else {
+        return Vec::new();
+    };
+    let mut timeline: Vec<i64> = first.iter().map(BarData::timestamp).collect();
+    for bars in rest {
         let same = bars.len() == timeline.len()
             && bars.iter().zip(&timeline).all(|(b, &t)| b.timestamp() == t);
         if same {
@@ -827,35 +1140,65 @@ fn memos(n: usize) -> Vec<Memo> {
     (0..n).map(|_| Memo::default()).collect()
 }
 
+/// Source of bars for a fill pass: either directly from the run's current
+/// bars (zero allocation) or from an explicit intrabar slice.
+enum BarsSource<'a> {
+    Current,
+    Slice(&'a [Option<Bar>]),
+}
+
 /// Mutable state of one run.
 struct Run<'a> {
     config: &'a Config,
     data: &'a [Vec<Bar>],
-    closes: &'a [Vec<f64>],
+    slot_closes: &'a [f64],
+    slot_opens: &'a [f64],
     actions: &'a [Vec<CorporateAction>],
     /// Next corporate action of each ticker.
     action_cursors: Vec<usize>,
     /// Tickers whose later bars are ignored.
     delisted: Vec<bool>,
+    /// Whether any ticker has been delisted so far.
+    any_delisted: bool,
     /// Index of the ticker quoting each ticker's currency, `None` for base.
     fx_source: Vec<Option<usize>>,
+    /// Every ticker trades in the base currency (no FX lookup needed).
+    all_base_fx: bool,
+    /// Any ticker is a derivative (future or perpetual).
+    has_derivatives: bool,
     cursors: Vec<usize>,
     active: Vec<bool>,
     /// Every ticker has a bar on every slot of the timeline.
     aligned: bool,
+    /// Current index into `timeline`.
+    slot_idx: usize,
     portfolio: Portfolio,
+    /// Bitset of tickers with a non-zero position (in ascending ticker order).
+    held_bits: Vec<u64>,
+    /// Number of currently open non-derivative short positions.
+    spot_short_count: usize,
     book: Vec<Pending>,
+    /// True while every order in `book` is a plain market order without legs,
+    /// OCO, reduce-only, liquidation, or `Day`/`GTD` time-in-force.
+    book_simple_market: bool,
+    /// Out-of-line bracket exit legs indexed by `Pending::legs_idx`.
+    legs_pool: Vec<Legs>,
+    /// Number of open orders in `book` per ticker, for O(1) `pending_orders` checks.
+    pending_counts: Vec<u32>,
     next_id: OrderId,
-    /// Index in `result.trades` of each ticker's open round trip.
-    open_trade: Vec<Option<usize>>,
-    /// Entered and exited quantity of each trade, for average prices.
-    trade_qty: Vec<(f64, f64)>,
+    /// `(trade_idx, entered_qty, exited_qty)` of each ticker's open round trip.
+    open_trade: Vec<Option<(usize, f64, f64)>>,
     result: BacktestResult,
     scratch: Scratch,
     /// No ticker has corporate actions.
     no_actions: bool,
     /// A margin account, or derivatives: margin checks run.
     has_margin: bool,
+    /// Any cash interest, margin interest, borrow fee, or short rebate may apply.
+    has_carry: bool,
+    /// Any ticker is a perpetual with funding.
+    #[cfg(feature = "crypto")]
+    has_perpetuals: bool,
     /// A cross-margined perpetual was liquidated on this slot.
     insured: Option<usize>,
     /// Finer bars per ticker.
@@ -868,9 +1211,15 @@ struct Run<'a> {
 /// Buffers of [`Run::fill`], reused from slot to slot.
 #[derive(Default)]
 struct Scratch {
-    hits: Vec<(usize, f64, bool, bool)>,
+    /// `(book_idx, raw_price, slip, at_open, class)`.
+    hits: Vec<(usize, f64, bool, bool, u8)>,
+    hits_tmp: Vec<(usize, f64, bool, bool, u8)>,
     expired: Vec<usize>,
     done: Vec<bool>,
+    bars: Vec<Option<Bar>>,
+    /// Scratch index lists for 2-class causal ordering in `fill_market_fast`.
+    class0: Vec<u32>,
+    class1: Vec<u32>,
 }
 
 /// Bracket exits to place.
@@ -892,13 +1241,38 @@ struct EntryBarExit {
 }
 
 impl Run<'_> {
+    /// Updates `held_bits` and `spot_short_count` after a fill on ticker `k`.
+    #[inline]
+    fn sync_position_flags(&mut self, k: usize, was_spot_short: bool) {
+        let pos = self.portfolio.position(TickerId(k));
+        let now_held = pos.quantity() != 0.0;
+        let now_spot_short = pos.is_short() && !pos.is_derivative();
+        if now_held {
+            self.held_bits[k >> 6] |= 1u64 << (k & 63);
+        } else {
+            self.held_bits[k >> 6] &= !(1u64 << (k & 63));
+        }
+        if was_spot_short != now_spot_short {
+            if now_spot_short {
+                self.spot_short_count += 1;
+            } else {
+                self.spot_short_count -= 1;
+            }
+        }
+    }
+
     /// Moves the cursors of the tickers with a bar at `t`.
+    #[inline]
     fn advance(&mut self, t: i64) {
         if self.aligned {
-            // Every ticker has a bar on every slot: no need to look.
+            if !self.any_delisted {
+                // Every ticker's cursor is implicitly `self.slot_idx + 1`.
+                return;
+            }
             for k in 0..self.data.len() {
-                self.active[k] = !self.delisted[k];
-                self.cursors[k] += usize::from(self.active[k]);
+                let active = !self.delisted[k];
+                self.active[k] = active;
+                self.cursors[k] += usize::from(active);
             }
             return;
         }
@@ -914,7 +1288,11 @@ impl Run<'_> {
     }
 
     /// Bar of ticker `k` at the current slot.
+    #[inline]
     fn current(&self, k: usize) -> Option<&Bar> {
+        if self.aligned && !self.any_delisted {
+            return self.data.get(k)?.get(self.slot_idx);
+        }
         if *self.active.get(k)? {
             self.data[k].get(self.cursors[k].checked_sub(1)?)
         } else {
@@ -922,19 +1300,33 @@ impl Run<'_> {
         }
     }
 
-    /// Last bar of ticker `k` up to the current slot.
-    fn last(&self, k: usize) -> Option<&Bar> {
-        self.data.get(k)?.get(self.cursors.get(k)?.checked_sub(1)?)
+    /// Last close of ticker `k` up to the current slot.
+    #[inline]
+    fn last_close(&self, k: usize) -> Option<f64> {
+        if self.aligned && !self.any_delisted && k < self.data.len() {
+            if !self.slot_closes.is_empty() {
+                return Some(self.slot_closes[self.slot_idx * self.data.len() + k]);
+            }
+            return self.data[k].get(self.slot_idx).map(BarData::close);
+        }
+        self.data
+            .get(k)?
+            .get(self.cursors.get(k)?.checked_sub(1)?)
+            .map(BarData::close)
     }
 
     /// Exchange rate of ticker `k`'s currency: the FX bar's open on this
     /// slot (for fills), or its close (for valuation).
+    #[inline]
     fn fx(&self, k: usize, at_open: bool) -> Option<f64> {
+        if self.all_base_fx {
+            return (k < self.fx_source.len()).then_some(1.0);
+        }
         match *self.fx_source.get(k)? {
             None => Some(1.0),
             Some(f) => match (at_open, self.current(f)) {
                 (true, Some(bar)) => Some(bar.open()),
-                _ => self.last(f).map(|b| b.close()),
+                _ => self.last_close(f),
             },
         }
     }
@@ -971,7 +1363,7 @@ impl Run<'_> {
                     .unwrap_or(self.portfolio.position(ticker).fx());
                 let amount = q * per_share * fx;
                 self.portfolio.charge(-amount);
-                if let Some(i) = self.open_trade[k] {
+                if let Some((i, _, _)) = self.open_trade[k] {
                     self.result.trades[i].pnl += amount;
                 }
                 self.result.events.push(Event::Dividend {
@@ -986,12 +1378,11 @@ impl Run<'_> {
                 for p in self.book.iter_mut().filter(|p| p.order.ticker == ticker) {
                     p.split(ratio);
                 }
-                if let Some(i) = self.open_trade[k] {
-                    let trade = &mut self.result.trades[i];
+                if let Some((i, entered, exited)) = &mut self.open_trade[k] {
+                    let trade = &mut self.result.trades[*i];
                     trade.quantity *= ratio;
                     trade.entry_price /= ratio;
                     trade.exit_price = trade.exit_price.map(|p| p / ratio);
-                    let (entered, exited) = &mut self.trade_qty[i];
                     *entered *= ratio;
                     *exited *= ratio;
                 }
@@ -1002,12 +1393,13 @@ impl Run<'_> {
                 });
             }
             CorporateActionKind::Delisting { price } => {
-                let price = price.or_else(|| self.last(k).map(|b| b.close()));
+                let price = price.or_else(|| self.last_close(k));
                 let mut spawned = Vec::new();
                 let (gone, kept) = std::mem::take(&mut self.book)
                     .into_iter()
                     .partition::<Vec<_>, _>(|p| p.order.ticker == ticker);
                 self.book = kept;
+                self.pending_counts[k] = 0;
                 for p in gone {
                     self.leave(&p, t, Some(UnfilledReason::Delisted), &mut spawned);
                 }
@@ -1016,7 +1408,12 @@ impl Run<'_> {
                 {
                     self.force_close(k, q.abs(), price, false, false, t);
                 }
+                if self.aligned && !self.any_delisted {
+                    // Materialize implicit aligned cursors before switching to per-ticker tracking.
+                    self.cursors.fill(self.slot_idx + 1);
+                }
                 self.delisted[k] = true;
+                self.any_delisted = true;
                 self.active[k] = false;
                 self.result.events.push(Event::Delisted {
                     timestamp: t,
@@ -1066,7 +1463,9 @@ impl Run<'_> {
         t: i64,
     ) {
         let ticker = TickerId(k);
-        let held = self.portfolio.position(ticker).quantity();
+        let pos_before = *self.portfolio.position(ticker);
+        let held = pos_before.quantity();
+        let was_spot_short = pos_before.is_short() && !pos_before.is_derivative();
         let quantity = quantity.min(held.abs());
         if quantity <= DUST {
             return;
@@ -1074,7 +1473,7 @@ impl Run<'_> {
         let side = if held > 0.0 { Side::Sell } else { Side::Buy };
         let fx = self
             .fx(k, true)
-            .unwrap_or(self.portfolio.position(ticker).fx());
+            .unwrap_or(pos_before.fx());
         let (price, fee, penalty) = self.close_terms(k, side, quantity, raw, slip, liquidation, fx);
         let delta = if held > 0.0 { -quantity } else { quantity };
         let id = self.next_id;
@@ -1085,6 +1484,7 @@ impl Run<'_> {
         let effect = self
             .portfolio
             .apply_fill(ticker, side, quantity, price, fx, fee, terms);
+        self.sync_position_flags(k, was_spot_short);
         self.result.fills.push(Fill {
             order_id: id,
             ticker,
@@ -1384,7 +1784,9 @@ impl Run<'_> {
 
     /// Cancels every open order (margin call).
     fn cancel_book(&mut self, t: i64) {
+        self.book_simple_market = true;
         for p in std::mem::take(&mut self.book) {
+            self.pending_counts[p.order.ticker.0] = 0;
             self.result
                 .unfilled
                 .push(unfilled(&p, t, UnfilledReason::MarginCall));
@@ -1393,10 +1795,14 @@ impl Run<'_> {
 
     /// Cancels the open orders of ticker `k` (its isolated liquidation).
     fn cancel_ticker(&mut self, k: usize, t: i64) {
+        if self.pending_counts[k] == 0 {
+            return;
+        }
         let (gone, kept): (Vec<Pending>, Vec<Pending>) = std::mem::take(&mut self.book)
             .into_iter()
             .partition(|p| p.order.ticker.0 == k);
         self.book = kept;
+        self.pending_counts[k] = 0;
         for p in gone {
             self.result
                 .unfilled
@@ -1426,6 +1832,7 @@ impl Run<'_> {
             && p.id == id
         {
             p.liquidation = true;
+            self.book_simple_market = false;
         }
     }
 
@@ -1532,10 +1939,15 @@ impl Run<'_> {
                     .iter()
                     .position(|&t| t == ticker)
                     .and_then(|k| {
-                        let idx = if self.active[k] && self.cursors[k] >= 2 {
-                            Some(self.cursors[k] - 2)
+                        let cur = if self.aligned && !self.any_delisted {
+                            self.slot_idx + 1
                         } else {
-                            self.cursors[k].checked_sub(1)
+                            self.cursors[k]
+                        };
+                        let idx = if self.active[k] && cur >= 2 {
+                            Some(cur - 2)
+                        } else {
+                            cur.checked_sub(1)
                         };
                         self.data[k].get(idx?)
                     })
@@ -1551,16 +1963,27 @@ impl Run<'_> {
     /// Interest on negative free cash (excluding spot short-sale proceeds),
     /// positive free-cash yield, short rebates and borrow fees for `dt`
     /// seconds. Returns the step's realized risk-free cash accrual fraction.
+    #[inline]
     fn carry(&mut self, dt: i64) -> f64 {
+        if !self.has_carry {
+            return 0.0;
+        }
         let years = dt as f64 / YEAR;
         let cash_r = self.resolve_rate(self.config.cash_rate);
         let cash_return = cash_r * years;
 
         let mut spot_short_mv = 0.0;
-        for k in 0..self.data.len() {
-            let pos = *self.portfolio.position(TickerId(k));
-            if pos.is_short() && !pos.is_derivative() {
-                spot_short_mv += pos.exposure();
+        if self.spot_short_count > 0 {
+            for (w, &bits) in self.held_bits.iter().enumerate() {
+                let mut m = bits;
+                while m != 0 {
+                    let k = (w << 6) + m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let pos = self.portfolio.position(TickerId(k));
+                    if pos.is_short() && !pos.is_derivative() {
+                        spot_short_mv += pos.exposure();
+                    }
+                }
             }
         }
 
@@ -1582,14 +2005,19 @@ impl Run<'_> {
                 self.portfolio
                     .charge(-spot_short_mv * m.short_rebate * years);
             }
-            if m.borrow_rate > 0.0 {
-                for k in 0..self.data.len() {
-                    let pos = *self.portfolio.position(TickerId(k));
-                    if pos.is_short() && !pos.is_derivative() {
-                        let fee = pos.exposure() * m.borrow_rate * years;
-                        self.portfolio.charge(fee);
-                        if let Some(i) = self.open_trade[k] {
-                            self.result.trades[i].pnl -= fee;
+            if m.borrow_rate > 0.0 && self.spot_short_count > 0 {
+                for (w, &bits) in self.held_bits.iter().enumerate() {
+                    let mut mask = bits;
+                    while mask != 0 {
+                        let k = (w << 6) + mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let pos = *self.portfolio.position(TickerId(k));
+                        if pos.is_short() && !pos.is_derivative() {
+                            let fee = pos.exposure() * m.borrow_rate * years;
+                            self.portfolio.charge(fee);
+                            if let Some((i, _, _)) = self.open_trade[k] {
+                                self.result.trades[i].pnl -= fee;
+                            }
                         }
                     }
                 }
@@ -1627,32 +2055,80 @@ impl Run<'_> {
             } else {
                 self.portfolio.charge(pay);
             }
-            if let Some(i) = self.open_trade[k] {
+            if let Some((i, _, _)) = self.open_trade[k] {
                 self.result.trades[i].pnl -= pay;
             }
         }
     }
 
-    /// Marks positions at the slot's closes and latest exchange rates.
-    /// Only held positions are marked: a flat ticker has nothing to value,
-    /// and a new position starts from its fill price.
-    fn mark(&mut self, t: i64) {
-        for k in 0..self.data.len() {
-            if !self.portfolio.holds(TickerId(k)) {
-                continue;
+    /// Marks held positions at the slot's closes and latest exchange rates,
+    /// returning `(equity, gross_exposure)` in one pass over `held_bits`.
+    #[inline]
+    fn mark_and_totals(&mut self, t: i64) -> (f64, f64) {
+        let mut value = 0.0;
+        let mut gross = 0.0;
+        // Fast path: aligned timeline, no delistings, all base-currency spot shares.
+        // Reads contiguous `slot_closes` row (L1 hit) and updates 64-byte `Position`.
+        if self.aligned && !self.any_delisted && self.all_base_fx && !self.has_derivatives {
+            let n = self.data.len();
+            let positions = self.portfolio.positions_mut();
+            if !self.slot_closes.is_empty() {
+                let row = &self.slot_closes[self.slot_idx * n..(self.slot_idx + 1) * n];
+                for (w, &bits) in self.held_bits.iter().enumerate() {
+                    let mut m = bits;
+                    while m != 0 {
+                        let k = (w << 6) + m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        let close = row[k];
+                        let pos = &mut positions[k];
+                        pos.set_mark(close, t);
+                        let v = pos.quantity() * close;
+                        value += v;
+                        gross += v.abs();
+                    }
+                }
+            } else {
+                let s = self.slot_idx;
+                for (w, &bits) in self.held_bits.iter().enumerate() {
+                    let mut m = bits;
+                    while m != 0 {
+                        let k = (w << 6) + m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        let close = self.data[k][s].close();
+                        let pos = &mut positions[k];
+                        pos.set_mark(close, t);
+                        let v = pos.quantity() * close;
+                        value += v;
+                        gross += v.abs();
+                    }
+                }
             }
-            if self.active[k]
-                && let Some(&close) = self.closes[k].get(self.cursors[k] - 1)
-            {
-                self.portfolio.mark(TickerId(k), close, t);
-            }
-            // Base-currency positions keep a rate of 1 from their fills.
-            if self.fx_source[k].is_some()
-                && let Some(fx) = self.fx(k, false)
-            {
-                self.portfolio.mark_fx(TickerId(k), fx);
+            return (self.portfolio.cash() + value, gross);
+        }
+        let all_base_fx = self.all_base_fx;
+        for (w, &bits) in self.held_bits.iter().enumerate() {
+            let mut m = bits;
+            while m != 0 {
+                let k = (w << 6) + m.trailing_zeros() as usize;
+                m &= m - 1;
+                let close = if self.aligned && !self.any_delisted {
+                    self.data[k].get(self.slot_idx).map(BarData::close)
+                } else if self.active[k] {
+                    self.data[k].get(self.cursors[k] - 1).map(BarData::close)
+                } else {
+                    None
+                };
+                let fx = if !all_base_fx && self.fx_source[k].is_some() {
+                    self.fx(k, false)
+                } else {
+                    None
+                };
+                let v = self.portfolio.mark_and_value(TickerId(k), close, fx, t);
+                value += v;
+                gross += v.abs();
             }
         }
+        (self.portfolio.cash() + value, gross)
     }
 
     /// Margin check at the close. Isolated positions below maintenance get
@@ -1727,6 +2203,7 @@ impl Run<'_> {
     }
 
     /// Adds an order to the book, or records it as invalid.
+    #[inline(always)]
     fn book(
         &mut self,
         t: i64,
@@ -1736,19 +2213,47 @@ impl Run<'_> {
         oco: Option<OrderId>,
     ) {
         let k = order.ticker.0;
-        let legs_valid = legs.is_none_or(|l| {
-            [l.take_profit, l.stop_loss]
+        let legs_valid = match legs {
+            None => true,
+            Some(l) => [l.take_profit, l.stop_loss]
                 .into_iter()
                 .flatten()
-                .all(|kind| Order { kind, ..order }.is_valid())
-        });
+                .all(|kind| Order { kind, ..order }.is_valid()),
+        };
         let tradable = !self.config.reference.get(k).copied().unwrap_or(true);
-        // No reference price: unknown ticker, or a ticker with no bar yet.
-        let reference = self.last(k).map(|b| b.close());
+        // Market orders on aligned non-delisted tickers always have a current
+        // bar and never read `Pending::best` (unless modified later, which
+        // refreshes `best` via `last_close`), so skip the price load.
+        let reference = if matches!(order.kind, crate::backtest::order::OrderKind::Market)
+            && self.aligned
+            && !self.any_delisted
+            && k < self.data.len()
+        {
+            Some(0.0)
+        } else {
+            self.last_close(k)
+        };
         match reference {
             Some(reference) if tradable && order.is_valid() && legs_valid => {
+                let legs_idx = match legs {
+                    None => NO_LEGS,
+                    Some(l) => {
+                        let idx = self.legs_pool.len() as u32;
+                        self.legs_pool.push(l);
+                        idx
+                    }
+                };
+                if !matches!(order.kind, crate::backtest::order::OrderKind::Market)
+                    || order.reduce_only
+                    || matches!(order.time_in_force, TimeInForce::Day | TimeInForce::GTD(_))
+                    || legs_idx != NO_LEGS
+                    || oco.is_some()
+                {
+                    self.book_simple_market = false;
+                }
                 self.book
-                    .push(Pending::new(id, order, reference, legs, oco));
+                    .push(Pending::new(id, order, reference, legs_idx, oco));
+                self.pending_counts[k] += 1;
             }
             _ => self.result.unfilled.push(Unfilled {
                 order_id: id,
@@ -1761,14 +2266,16 @@ impl Run<'_> {
     }
 
     /// Whether ticker `k` holds a position.
+    #[inline]
     fn held(&self, k: usize) -> bool {
         self.portfolio.position(TickerId(k)).quantity().abs() > DUST
     }
 
     /// Whether an order on ticker `k` would be an entry for
     /// [`Config::with_max_positions`]: `k` is flat with nothing waiting.
+    #[inline]
     fn is_entry(&self, k: usize) -> bool {
-        !self.held(k) && !self.book.iter().any(|p| p.order.ticker.0 == k)
+        !self.held(k) && self.pending_counts.get(k).copied().unwrap_or(0) == 0
     }
 
     /// Enforces [`Config::with_max_positions`] on the slot's new entries,
@@ -1828,6 +2335,9 @@ impl Run<'_> {
             .into_iter()
             .partition(|p| out.contains(&p.order.ticker.0));
         self.book = kept;
+        for &k in &out {
+            self.pending_counts[k] = 0;
+        }
         for p in gone {
             self.result
                 .unfilled
@@ -1836,20 +2346,27 @@ impl Run<'_> {
     }
 
     /// Applies the rules' actions, in order, then the position cap.
-    fn apply(&mut self, t: i64, actions: Vec<Action>) {
+    fn apply(&mut self, t: i64, actions: &mut Vec<Action>) {
         let mut spawned: Vec<Spawn> = Vec::new();
         let capped = self.config.max_positions.is_some();
         // Tickers whose first order on this slot was an entry.
         let mut entries: Vec<usize> = Vec::new();
         let mut priority: Vec<(usize, f64)> = Vec::new();
-        for action in actions {
+        for action in actions.drain(..) {
             match action {
-                Action::Submit { id, order, legs } => {
+                Action::Submit { id, order } => {
                     let k = order.ticker.0;
                     if capped && !entries.contains(&k) && self.is_entry(k) {
                         entries.push(k);
                     }
-                    self.book(t, id, order, legs, None);
+                    self.book(t, id, order, None, None);
+                }
+                Action::SubmitBracket { id, order, legs } => {
+                    let k = order.ticker.0;
+                    if capped && !entries.contains(&k) && self.is_entry(k) {
+                        entries.push(k);
+                    }
+                    self.book(t, id, order, Some(*legs), None);
                 }
                 Action::Priority(ticker, score) => {
                     if capped {
@@ -1859,14 +2376,19 @@ impl Run<'_> {
                 Action::Cancel(id) => {
                     if let Some(i) = self.book.iter().position(|p| p.id == id) {
                         let p = self.book.remove(i);
+                        self.pending_counts[p.order.ticker.0] -= 1;
                         self.leave(&p, t, Some(UnfilledReason::Cancelled), &mut spawned);
                     }
                 }
                 Action::CancelAll(ticker) => {
+                    if self.pending_counts[ticker.0] == 0 {
+                        continue;
+                    }
                     let (gone, kept) = std::mem::take(&mut self.book)
                         .into_iter()
                         .partition(|p| p.order.ticker == ticker);
                     self.book = kept;
+                    self.pending_counts[ticker.0] = 0;
                     for p in gone {
                         self.leave(&p, t, Some(UnfilledReason::Cancelled), &mut spawned);
                     }
@@ -1875,14 +2397,14 @@ impl Run<'_> {
                     let Some(i) = self.book.iter().position(|p| p.id == id) else {
                         continue;
                     };
-                    let reference = self
-                        .last(self.book[i].order.ticker.0)
-                        .map_or(0.0, |b| b.close());
+                    let reference = self.last_close(self.book[i].order.ticker.0).unwrap_or(0.0);
                     if !self.book[i].modify(change, reference) {
                         self.result.events.push(Event::ModifyRejected {
                             timestamp: t,
                             order_id: id,
                         });
+                    } else {
+                        self.book_simple_market = false;
                     }
                 }
             }
@@ -1890,7 +2412,9 @@ impl Run<'_> {
         if !entries.is_empty() {
             self.cap_entries(t, entries, &priority);
         }
-        self.spawn(t, spawned);
+        if !spawned.is_empty() {
+            self.spawn(t, spawned);
+        }
     }
 
     /// Records an order leaving the book. A bracket entry that filled
@@ -1902,7 +2426,7 @@ impl Run<'_> {
         reason: Option<UnfilledReason>,
         spawned: &mut Vec<Spawn>,
     ) {
-        let reference = self.last(p.order.ticker.0).map_or(0.0, |b| b.close());
+        let reference = self.last_close(p.order.ticker.0).unwrap_or(0.0);
         self.leave_with(p, t, reason, reference, None, spawned);
     }
 
@@ -1918,9 +2442,9 @@ impl Run<'_> {
         if let Some(reason) = reason {
             self.result.unfilled.push(unfilled(p, t, reason));
         }
-        if p.legs.is_some() && p.filled > DUST {
+        if p.has_legs() && p.filled > DUST {
             spawned.push(Spawn {
-                entry: p.clone(),
+                entry: *p,
                 quantity: p.filled,
                 reference,
                 entry_bar_at_open,
@@ -1933,9 +2457,10 @@ impl Run<'_> {
     fn spawn(&mut self, t: i64, spawned: Vec<Spawn>) -> Vec<EntryBarExit> {
         let mut entry_exits = Vec::new();
         for item in spawned {
-            let Some(legs) = item.entry.legs else {
+            if !item.entry.has_legs() {
                 continue;
-            };
+            }
+            let legs = self.legs_pool[item.entry.legs_idx as usize];
             let side = match item.entry.order.side {
                 Side::Buy => Side::Sell,
                 Side::Sell => Side::Buy,
@@ -1952,7 +2477,7 @@ impl Run<'_> {
                 if let Some(p) = self.book.last_mut()
                     && p.id == id
                 {
-                    *p = Pending::new(id, exit, item.reference, None, Some(item.entry.id));
+                    *p = Pending::new(id, exit, item.reference, NO_LEGS, Some(item.entry.id));
                     if let Some(at_open) = item.entry_bar_at_open {
                         entry_exits.push(EntryBarExit {
                             id,
@@ -1965,15 +2490,6 @@ impl Run<'_> {
             }
         }
         entry_exits
-    }
-
-    /// Whether `order` strictly reduces the live position on its ticker.
-    fn reduces_position(&self, order: Order) -> bool {
-        let held = self.portfolio.position(order.ticker).quantity();
-        match order.side {
-            Side::Buy => held < -DUST,
-            Side::Sell => held > DUST,
-        }
     }
 
     /// Finer bars covering slot `t` for ticker `k`, if complete (non-empty
@@ -2016,21 +2532,28 @@ impl Run<'_> {
         if self.book.is_empty() {
             return;
         }
-        let n = self.data.len();
+        if self.book_simple_market
+            && self.aligned
+            && !self.any_delisted
+            && self.all_base_fx
+            && !self.has_margin
+            && !self.has_derivatives
+            && self.config.intrabar.is_none()
+            && self.config.volume_limit.is_none()
+            && !self.config.fit_to_cash
+        {
+            self.fill_market_fast(t);
+            return;
+        }
         if self.config.intrabar.is_some() {
-            let mut has_order = vec![false; n];
-            for p in &self.book {
-                if let Some(slot) = has_order.get_mut(p.order.ticker.0) {
-                    *slot = true;
-                }
-            }
+            let n = self.data.len();
             let mut resolved = vec![false; n];
             let mut last_ts = vec![i64::MIN; n];
             let mut sub_events: Vec<(i64, usize, Bar)> = Vec::new();
             let mut any_resolved = false;
             let mut any_unresolved = false;
             for k in 0..n {
-                if !has_order[k] || self.current(k).is_none() {
+                if self.pending_counts[k] == 0 || self.current(k).is_none() {
                     continue;
                 }
                 if let Some(subs) = self.intrabar_bars(k, t) {
@@ -2047,116 +2570,422 @@ impl Run<'_> {
             }
             if any_resolved {
                 sub_events.sort_by_key(|&(ts, k, _)| (ts, k));
+                let mut bars = std::mem::take(&mut self.scratch.bars);
+                bars.resize(n, None);
                 let mut i = 0;
                 while i < sub_events.len() && !self.book.is_empty() {
                     let ts = sub_events[i].0;
-                    let mut bars: Vec<Option<Bar>> = vec![None; n];
+                    bars.fill(None);
                     while i < sub_events.len() && sub_events[i].0 == ts {
                         let (_, k, b) = sub_events[i];
                         bars[k] = Some(b);
                         i += 1;
                     }
-                    self.fill_pass(t, &bars, |k| ts == last_ts[k]);
+                    self.fill_pass(t, BarsSource::Slice(&bars), |k| ts == last_ts[k]);
                 }
                 if any_unresolved && !self.book.is_empty() {
-                    let bars: Vec<Option<Bar>> = (0..n)
-                        .map(|k| (!resolved[k]).then(|| self.current(k).copied()).flatten())
-                        .collect();
-                    self.fill_pass(t, &bars, |_| true);
+                    for (k, slot) in bars.iter_mut().enumerate() {
+                        *slot = if !resolved[k] {
+                            self.current(k).copied()
+                        } else {
+                            None
+                        };
+                    }
+                    self.fill_pass(t, BarsSource::Slice(&bars), |_| true);
                 }
+                self.scratch.bars = bars;
                 return;
             }
         }
-        let bars: Vec<Option<Bar>> = (0..n).map(|k| self.current(k).copied()).collect();
-        self.fill_pass(t, &bars, |_| true);
+        self.fill_pass(t, BarsSource::Current, |_| true);
     }
 
-    /// Runs one fill pass against `bars` (indexed by ticker), followed by an
-    /// entry-bar pass for any newly spawned bracket exits.
+    /// Dedicated fast path for plain cash-account market orders on aligned
+    /// base-currency data (no margin, derivatives, volume limit, fit-to-cash,
+    /// brackets, OCO, or intrabar). Preserves exact 2-class causal ordering
+    /// (reducing sells first, then buys/non-reducing sells, submission order
+    /// within each class) with zero `hits`/`done`/`expired`/`spawned` overhead.
+    fn fill_market_fast(&mut self, t: i64) {
+        let mut book = std::mem::take(&mut self.book);
+        self.book_simple_market = true;
+        let len = book.len();
+        if len == 0 {
+            self.book = book;
+            return;
+        }
+        let mut class0 = std::mem::take(&mut self.scratch.class0);
+        let mut class1 = std::mem::take(&mut self.scratch.class1);
+        class0.clear();
+        class1.clear();
+        let mut all_class0 = true;
+        let mut all_class1 = true;
+        for (i, p) in book.iter().enumerate() {
+            let reduces = p.order.side == Side::Sell
+                && self.portfolio.position(p.order.ticker).quantity() > DUST;
+            if reduces {
+                all_class1 = false;
+                class0.push(i as u32);
+            } else {
+                all_class0 = false;
+                class1.push(i as u32);
+            }
+        }
+        let n = self.data.len();
+        let s = self.slot_idx;
+        let use_slot_opens = !self.slot_opens.is_empty();
+        let open_base = s * n;
+
+        #[inline(always)]
+        fn track_spot_cash(
+            run: &mut Run<'_>,
+            k: usize,
+            held: f64,
+            is_buy: bool,
+            qty: f64,
+            price: f64,
+            fee: f64,
+            t: i64,
+        ) {
+            if is_buy {
+                // Cash account cannot be short: a buy is always opening/adding.
+                if qty <= DUST {
+                    return;
+                }
+                if let Some((i, entered, _)) = &mut run.open_trade[k] {
+                    let trade = &mut run.result.trades[*i];
+                    trade.entry_price = if *entered == 0.0 {
+                        price
+                    } else {
+                        (trade.entry_price * *entered + price * qty) / (*entered + qty)
+                    };
+                    *entered += qty;
+                    trade.pnl -= qty * price + fee;
+                    trade.fees += fee;
+                    trade.cost += qty * price;
+                    trade.quantity = trade.quantity.max(held + qty);
+                } else {
+                    let i = run.result.trades.len();
+                    let notional = qty * price;
+                    run.result.trades.push(Trade {
+                        ticker: TickerId(k),
+                        direction: Direction::Long,
+                        entry_time: t,
+                        exit_time: None,
+                        quantity: held + qty,
+                        entry_price: price,
+                        exit_price: None,
+                        pnl: -notional - fee,
+                        fees: fee,
+                        cost: notional,
+                    });
+                    run.open_trade[k] = Some((i, qty, 0.0));
+                }
+            } else if let Some((i, _, exited)) = &mut run.open_trade[k] {
+                // Cash account sell (validated `qty <= held + DUST`): always closing.
+                let closing = qty.min(held);
+                if closing > 0.0 {
+                    let i = *i;
+                    let trade = &mut run.result.trades[i];
+                    let opening = qty - closing;
+                    let part_fee = if opening == 0.0 {
+                        fee
+                    } else {
+                        fee * closing / qty
+                    };
+                    trade.exit_price = Some(if *exited == 0.0 {
+                        price
+                    } else {
+                        (trade.exit_price.unwrap_or(0.0) * *exited + price * closing)
+                            / (*exited + closing)
+                    });
+                    *exited += closing;
+                    trade.pnl += closing * price - part_fee;
+                    trade.fees += part_fee;
+                    if held - closing < DUST {
+                        trade.exit_time = Some(t);
+                        run.open_trade[k] = None;
+                    }
+                }
+            }
+        }
+
+        #[inline(always)]
+        fn exec_one(
+            run: &mut Run<'_>,
+            p: &Pending,
+            t: i64,
+            s: usize,
+            use_slot_opens: bool,
+            open_base: usize,
+        ) {
+            let order = p.order;
+            let k = order.ticker.0;
+            run.pending_counts[k] -= 1;
+            let raw = if use_slot_opens {
+                run.slot_opens[open_base + k]
+            } else {
+                run.data[k][s].open()
+            };
+            let c = run.config;
+            let is_buy = order.side == Side::Buy;
+            let price = c.slipped(k, order.side, raw);
+            let qty = order.quantity;
+            let notional = price * qty;
+            let fee = c.fee.on(notional, qty);
+            let held = run.portfolio.position(order.ticker).quantity();
+            if !is_buy {
+                if qty > held.max(0.0) + DUST {
+                    run.result.unfilled.push(unfilled(
+                        p,
+                        t,
+                        UnfilledReason::InsufficientPosition,
+                    ));
+                    return;
+                }
+            } else if notional + fee > run.portfolio.cash() + DUST {
+                run.result
+                    .unfilled
+                    .push(unfilled(p, t, UnfilledReason::InsufficientFunds));
+                return;
+            }
+            let delta = if is_buy { qty } else { -qty };
+            track_spot_cash(run, k, held, is_buy, qty, price, fee, t);
+            let now_held = run.portfolio.apply_spot_cash_fill(k, delta, qty, price, fee);
+            if now_held {
+                run.held_bits[k >> 6] |= 1u64 << (k & 63);
+            } else {
+                run.held_bits[k >> 6] &= !(1u64 << (k & 63));
+            }
+            run.result.fills.push(Fill {
+                order_id: p.id,
+                ticker: order.ticker,
+                side: order.side,
+                quantity: qty,
+                price,
+                fx: 1.0,
+                fee,
+                timestamp: t,
+            });
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[inline(always)]
+        fn prefetch_order(run: &Run<'_>, p: &Pending) {
+            let nk = p.order.ticker.0;
+            unsafe {
+                use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                let pos = run.portfolio.position(TickerId(nk));
+                _mm_prefetch(
+                    (pos as *const crate::portfolio::Position).cast::<i8>(),
+                    _MM_HINT_T0,
+                );
+                if let Some((ti, _, _)) = run.open_trade[nk] {
+                    let tr = &run.result.trades[ti];
+                    _mm_prefetch((tr as *const Trade).cast::<i8>(), _MM_HINT_T0);
+                }
+            }
+        }
+
+        if all_class0 || all_class1 {
+            for (i, p) in book.iter().enumerate() {
+                #[cfg(target_arch = "x86_64")]
+                if let Some(next_p) = book.get(i + 2) {
+                    prefetch_order(self, next_p);
+                }
+                exec_one(self, p, t, s, use_slot_opens, open_base);
+            }
+        } else {
+            for (j, &idx) in class0.iter().enumerate() {
+                #[cfg(target_arch = "x86_64")]
+                if let Some(&nidx) = class0.get(j + 2) {
+                    prefetch_order(self, &book[nidx as usize]);
+                }
+                exec_one(self, &book[idx as usize], t, s, use_slot_opens, open_base);
+            }
+            for (j, &idx) in class1.iter().enumerate() {
+                #[cfg(target_arch = "x86_64")]
+                if let Some(&nidx) = class1.get(j + 2) {
+                    prefetch_order(self, &book[nidx as usize]);
+                }
+                exec_one(self, &book[idx as usize], t, s, use_slot_opens, open_base);
+            }
+        }
+        book.clear();
+        self.book = book;
+        self.scratch.class0 = class0;
+        self.scratch.class1 = class1;
+    }
+
+    /// Reads ticker `k`'s bar from `bars` without allocating a full-market vector.
+    #[inline]
+    fn bar_from(&self, bars: &BarsSource<'_>, k: usize) -> Option<Bar> {
+        match bars {
+            BarsSource::Current => self.current(k).copied(),
+            BarsSource::Slice(slice) => slice.get(k).copied().flatten(),
+        }
+    }
+
+    /// Runs one fill pass against `bars`, followed by an entry-bar pass for
+    /// any newly spawned bracket exits.
     fn fill_pass(
         &mut self,
         t: i64,
-        bars: &[Option<Bar>],
+        bars: BarsSource<'_>,
         expire_immediate: impl Fn(usize) -> bool,
     ) {
         let config = self.config;
         // Buffers kept between slots: no allocation per slot.
         let mut hits = std::mem::take(&mut self.scratch.hits);
+        let mut hits_tmp = std::mem::take(&mut self.scratch.hits_tmp);
         let mut expired = std::mem::take(&mut self.scratch.expired);
         let mut done = std::mem::take(&mut self.scratch.done);
         hits.clear();
         expired.clear();
         done.clear();
+        let mut sorted = true;
+        let mut last_class = 0u8;
+        let fast_aligned = matches!(bars, BarsSource::Current)
+            && self.aligned
+            && !self.any_delisted;
+        let n = self.data.len();
+        let open_row: &[f64] = if fast_aligned && !self.slot_opens.is_empty() {
+            &self.slot_opens[self.slot_idx * n..(self.slot_idx + 1) * n]
+        } else {
+            &[]
+        };
         for (i, p) in self.book.iter_mut().enumerate() {
             let k = p.order.ticker.0;
-            let Some(bar) = bars.get(k).copied().flatten() else {
-                continue;
-            };
-            let day = match config.interval {
-                Interval::D1 | Interval::W1 => t.div_euclid(DAY),
-                _ => (t + config.session_offset[k]).div_euclid(DAY),
-            };
             let side = p.order.side;
-            match p.attempt(
-                &bar,
-                t,
-                day,
-                config.limit_penetration,
-                expire_immediate(k),
-                |raw| config.slipped(k, side, raw),
-            ) {
+            let attempt = if fast_aligned
+                && matches!(p.order.kind, crate::backtest::order::OrderKind::Market)
+                && matches!(
+                    p.order.time_in_force,
+                    TimeInForce::GTC | TimeInForce::IOC | TimeInForce::FOK | TimeInForce::AON
+                )
+            {
+                let open = if !open_row.is_empty() {
+                    open_row[k]
+                } else {
+                    self.data[k][self.slot_idx].open()
+                };
+                Attempt::Fill {
+                    price: open,
+                    slip: true,
+                    at_open: true,
+                }
+            } else {
+                let bar = match &bars {
+                    BarsSource::Current => {
+                        if fast_aligned {
+                            self.data.get(k).and_then(|d| d.get(self.slot_idx)).copied()
+                        } else if *self.active.get(k).unwrap_or(&false) {
+                            self.data[k].get(self.cursors[k].wrapping_sub(1)).copied()
+                        } else {
+                            None
+                        }
+                    }
+                    BarsSource::Slice(slice) => slice.get(k).copied().flatten(),
+                };
+                let Some(bar) = bar else {
+                    continue;
+                };
+                let day = || match config.interval {
+                    Interval::D1 | Interval::W1 => t.div_euclid(DAY),
+                    _ => (t + config.session_offset[k]).div_euclid(DAY),
+                };
+                p.attempt(
+                    &bar,
+                    t,
+                    day,
+                    config.limit_penetration,
+                    expire_immediate(k),
+                    |raw| config.slipped(k, side, raw),
+                )
+            };
+            match attempt {
                 Attempt::Fill {
                     price,
                     slip,
                     at_open,
-                } => hits.push((i, price, slip, at_open)),
+                } => {
+                    let held = self.portfolio.position(p.order.ticker).quantity();
+                    let reduces = match side {
+                        Side::Buy => held < -DUST,
+                        Side::Sell => held > DUST,
+                    };
+                    // 4-class deterministic causal fill ordering:
+                    // 0: at_open && reduces_position
+                    // 1: at_open && !reduces_position
+                    // 2: !at_open && !reduces_position
+                    // 3: !at_open && reduces_position
+                    let class: u8 = match (at_open, reduces) {
+                        (true, true) => 0,
+                        (true, false) => 1,
+                        (false, false) => 2,
+                        (false, true) => 3,
+                    };
+                    if class < last_class {
+                        sorted = false;
+                    }
+                    last_class = class;
+                    hits.push((i, price, slip, at_open, class));
+                }
                 Attempt::Wait => {}
                 Attempt::Expire => expired.push(i),
             }
         }
-        // 4-class deterministic causal fill ordering:
-        // 0: at_open && reduces_position
-        // 1: at_open && !reduces_position
-        // 2: !at_open && !reduces_position
-        // 3: !at_open && reduces_position
-        hits.sort_by_key(|&(i, _, _, at_open)| {
-            let reduces = self.reduces_position(self.book[i].order);
-            let class: u8 = match (at_open, reduces) {
-                (true, true) => 0,
-                (true, false) => 1,
-                (false, false) => 2,
-                (false, true) => 3,
-            };
-            (class, i)
-        });
+        // Stable O(k) 4-bucket counting reorder when classes are out of order.
+        if !sorted {
+            let mut counts = [0usize; 4];
+            for &(_, _, _, _, c) in &hits {
+                counts[c as usize] += 1;
+            }
+            let mut offsets = [0usize; 4];
+            offsets[1] = counts[0];
+            offsets[2] = offsets[1] + counts[1];
+            offsets[3] = offsets[2] + counts[2];
+            hits_tmp.resize(hits.len(), (0, 0.0, false, false, 0));
+            for &item in &hits {
+                let c = item.4 as usize;
+                hits_tmp[offsets[c]] = item;
+                offsets[c] += 1;
+            }
+            std::mem::swap(&mut hits, &mut hits_tmp);
+        }
 
         // Orders leaving the book, by book index. Few brackets per slot: a Vec.
-        done.resize(self.book.len(), false);
+        let book_len = self.book.len();
+        done.resize(book_len, false);
+        let mut done_count = 0usize;
         let mut spawned: Vec<Spawn> = Vec::new();
         let mut filled_groups: Vec<OrderId> = Vec::new();
         for &i in &expired {
-            let p = self.book[i].clone();
+            let p = self.book[i];
             done[i] = true;
+            done_count += 1;
             self.leave(&p, t, Some(UnfilledReason::Expired), &mut spawned);
         }
-        for &(i, raw, slip, at_open) in &hits {
-            let p = self.book[i].clone();
-            if p.oco.is_some_and(|g| filled_groups.contains(&g)) {
+        for &(i, raw, slip, at_open, _) in &hits {
+            let id = self.book[i].id;
+            let order = self.book[i].order;
+            let oco = self.book[i].oco();
+            let liquidation = self.book[i].liquidation;
+            let has_legs = self.book[i].has_legs();
+            if !filled_groups.is_empty() && oco.is_some_and(|g| filled_groups.contains(&g)) {
                 continue; // its bracket sibling filled first: cancelled below
             }
-            let k = p.order.ticker.0;
-            let Some(bar) = bars.get(k).copied().flatten() else {
-                continue;
-            };
-            let remaining = p.remaining();
-            let (target_qty, clamped_reduce_only) = if p.order.reduce_only {
-                let held = self.portfolio.position(p.order.ticker).quantity();
-                let reduces = match p.order.side {
+            let k = order.ticker.0;
+            let remaining = self.book[i].remaining();
+            let (target_qty, clamped_reduce_only) = if order.reduce_only {
+                let held = self.portfolio.position(order.ticker).quantity();
+                let reduces = match order.side {
                     Side::Buy => held < -DUST,
                     Side::Sell => held > DUST,
                 };
                 if !reduces {
+                    let p = self.book[i];
                     done[i] = true;
+                    done_count += 1;
                     self.leave(&p, t, Some(UnfilledReason::ReduceOnly), &mut spawned);
                     continue;
                 }
@@ -2166,19 +2995,24 @@ impl Run<'_> {
             } else {
                 (remaining, false)
             };
-            let volume = bar.volume() as f64;
-            let capacity = self
-                .config
-                .volume_limit
-                .map_or(f64::INFINITY, |f| f * volume);
-            let quantity = target_qty.min(capacity);
+            let quantity = match self.config.volume_limit {
+                None => target_qty,
+                Some(f) => {
+                    let Some(bar) = self.bar_from(&bars, k) else {
+                        continue;
+                    };
+                    target_qty.min(f * bar.volume() as f64)
+                }
+            };
             let complete_target = quantity >= target_qty - DUST;
             let complete_order = quantity >= remaining - DUST;
-            let tif = p.order.time_in_force;
+            let tif = order.time_in_force;
             let immediate = matches!(tif, TimeInForce::IOC | TimeInForce::FOK);
             if quantity <= DUST || (!complete_target && tif == TimeInForce::FOK) {
                 if immediate && expire_immediate(k) {
+                    let p = self.book[i];
                     done[i] = true;
+                    done_count += 1;
                     self.leave(&p, t, Some(UnfilledReason::Expired), &mut spawned);
                 }
                 continue;
@@ -2186,18 +3020,19 @@ impl Run<'_> {
             if !complete_target && tif == TimeInForce::AON {
                 continue;
             }
-            match self.execute(&p, quantity, raw, slip, t) {
+            match self.execute(id, order, liquidation, quantity, raw, slip, t) {
                 Ok((fill, short)) => {
                     self.book[i].record_fill(fill.quantity);
-                    if let Some(group) = p.oco {
+                    if let Some(group) = oco {
                         filled_groups.push(group);
                     }
-                    let p = self.book[i].clone();
                     if let Some(reason) = short {
                         // Fitted to the cash: the rest cannot fill.
+                        let p_after = self.book[i];
                         done[i] = true;
+                        done_count += 1;
                         self.leave_with(
-                            &p,
+                            &p_after,
                             t,
                             Some(reason),
                             fill.price,
@@ -2206,22 +3041,28 @@ impl Run<'_> {
                         );
                     } else if complete_order {
                         done[i] = true;
-                        if p.legs.is_some() {
+                        done_count += 1;
+                        if has_legs {
+                            let p_after = self.book[i];
                             spawned.push(Spawn {
-                                entry: p.clone(),
-                                quantity: p.filled,
+                                entry: p_after,
+                                quantity: p_after.filled,
                                 reference: fill.price,
                                 entry_bar_at_open: Some(at_open),
                             });
                         }
                     } else if clamped_reduce_only && complete_target {
                         // Reduce-only order flattened the live position; drop remainder.
+                        let p_after = self.book[i];
                         done[i] = true;
-                        self.leave(&p, t, Some(UnfilledReason::ReduceOnly), &mut spawned);
+                        done_count += 1;
+                        self.leave(&p_after, t, Some(UnfilledReason::ReduceOnly), &mut spawned);
                     } else if tif == TimeInForce::IOC && expire_immediate(k) {
+                        let p_after = self.book[i];
                         done[i] = true;
+                        done_count += 1;
                         self.leave_with(
-                            &p,
+                            &p_after,
                             t,
                             Some(UnfilledReason::Expired),
                             fill.price,
@@ -2232,7 +3073,9 @@ impl Run<'_> {
                     self.result.fills.push(fill);
                 }
                 Err(reason) => {
+                    let p = self.book[i];
                     done[i] = true;
+                    done_count += 1;
                     self.leave(&p, t, Some(reason), &mut spawned);
                 }
             }
@@ -2241,27 +3084,41 @@ impl Run<'_> {
         // Cancel the other exits of every bracket that just exited.
         if !filled_groups.is_empty() {
             for (i, p) in self.book.iter().enumerate() {
-                if !done[i] && p.oco.is_some_and(|g| filled_groups.contains(&g)) {
+                if !done[i] && p.oco().is_some_and(|g| filled_groups.contains(&g)) {
                     done[i] = true;
+                    done_count += 1;
                     self.result
                         .unfilled
                         .push(unfilled(p, t, UnfilledReason::BracketSibling));
                 }
             }
         }
-        let mut index = 0;
-        self.book.retain(|_| {
-            index += 1;
-            !done[index - 1]
-        });
-        self.scratch = Scratch {
-            hits,
-            expired,
-            done,
-        };
-        let entry_exits = self.spawn(t, spawned);
-        if !entry_exits.is_empty() {
-            self.fill_entry_bar_exits(t, bars, entry_exits);
+        if done_count == book_len {
+            for p in self.book.drain(..) {
+                self.pending_counts[p.order.ticker.0] -= 1;
+            }
+            self.book_simple_market = true;
+        } else if done_count > 0 {
+            let mut index = 0;
+            let pending_counts = &mut self.pending_counts;
+            self.book.retain(|p| {
+                let keep = !done[index];
+                index += 1;
+                if !keep {
+                    pending_counts[p.order.ticker.0] -= 1;
+                }
+                keep
+            });
+        }
+        self.scratch.hits = hits;
+        self.scratch.hits_tmp = hits_tmp;
+        self.scratch.expired = expired;
+        self.scratch.done = done;
+        if !spawned.is_empty() {
+            let entry_exits = self.spawn(t, spawned);
+            if !entry_exits.is_empty() {
+                self.fill_entry_bar_exits(t, &bars, entry_exits);
+            }
         }
     }
 
@@ -2271,7 +3128,7 @@ impl Run<'_> {
     fn fill_entry_bar_exits(
         &mut self,
         t: i64,
-        bars: &[Option<Bar>],
+        bars: &BarsSource<'_>,
         entry_exits: Vec<EntryBarExit>,
     ) {
         let mut filled_groups: Vec<OrderId> = Vec::new();
@@ -2283,11 +3140,11 @@ impl Run<'_> {
             let Some(i) = self.book.iter().position(|p| p.id == ex.id) else {
                 continue;
             };
-            if self.book[i].oco.is_some_and(|g| filled_groups.contains(&g)) {
+            if self.book[i].oco().is_some_and(|g| filled_groups.contains(&g)) {
                 continue;
             }
             let k = self.book[i].order.ticker.0;
-            let Some(bar) = bars.get(k).copied().flatten() else {
+            let Some(bar) = self.bar_from(bars, k) else {
                 continue;
             };
             let side = self.book[i].order.side;
@@ -2313,7 +3170,7 @@ impl Run<'_> {
             let day = self.day_of(k, t);
             let config = self.config;
             let attempt =
-                self.book[i].attempt(&synth, t, day, config.limit_penetration, false, |raw| {
+                self.book[i].attempt(&synth, t, || day, config.limit_penetration, false, |raw| {
                     config.slipped(k, side, raw)
                 });
             let Attempt::Fill {
@@ -2322,7 +3179,7 @@ impl Run<'_> {
             else {
                 continue;
             };
-            let p = self.book[i].clone();
+            let p = self.book[i];
             let remaining = p.remaining();
             let held = self.portfolio.position(p.order.ticker).quantity();
             let reduces = match p.order.side {
@@ -2348,13 +3205,13 @@ impl Run<'_> {
             }
             let complete_target = quantity >= target_qty - DUST;
             let complete_order = quantity >= remaining - DUST;
-            match self.execute(&p, quantity, raw, slip, t) {
+            match self.execute(p.id, p.order, p.liquidation, quantity, raw, slip, t) {
                 Ok((fill, short)) => {
                     self.book[i].record_fill(fill.quantity);
-                    if let Some(group) = p.oco {
+                    if let Some(group) = p.oco() {
                         filled_groups.push(group);
                     }
-                    let p_after = self.book[i].clone();
+                    let p_after = self.book[i];
                     if let Some(reason) = short {
                         done_ids.push(ex.id);
                         self.result.unfilled.push(unfilled(&p_after, t, reason));
@@ -2378,7 +3235,8 @@ impl Run<'_> {
         }
         if !filled_groups.is_empty() {
             for p in &self.book {
-                if !done_ids.contains(&p.id) && p.oco.is_some_and(|g| filled_groups.contains(&g)) {
+                if !done_ids.contains(&p.id) && p.oco().is_some_and(|g| filled_groups.contains(&g))
+                {
                     done_ids.push(p.id);
                     self.result
                         .unfilled
@@ -2387,7 +3245,14 @@ impl Run<'_> {
             }
         }
         if !done_ids.is_empty() {
-            self.book.retain(|p| !done_ids.contains(&p.id));
+            let pending_counts = &mut self.pending_counts;
+            self.book.retain(|p| {
+                let keep = !done_ids.contains(&p.id);
+                if !keep {
+                    pending_counts[p.order.ticker.0] -= 1;
+                }
+                keep
+            });
         }
     }
 
@@ -2395,15 +3260,18 @@ impl Run<'_> {
     /// margin and position allow. With fit-to-cash, fills the largest
     /// quantity they allow instead; the second value is then the reason
     /// the rest cannot fill.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
     fn execute(
         &mut self,
-        p: &Pending,
+        id: OrderId,
+        order: Order,
+        liquidation: bool,
         quantity: f64,
         raw: f64,
         slip: bool,
         t: i64,
     ) -> Result<(Fill, Option<UnfilledReason>), UnfilledReason> {
-        let order = p.order;
         let k = order.ticker.0;
         let c = self.config;
         let fx = self.fx(k, true).ok_or(UnfilledReason::NoFxRate)?;
@@ -2412,39 +3280,44 @@ impl Run<'_> {
         } else {
             raw
         };
-        let (quantity, short) = match self.allowed(order, quantity, price, fx) {
-            Ok(()) => (quantity, None),
-            Err(reason) if c.fit_to_cash => {
-                let fitted = self.fit(order, quantity, price, fx);
-                if fitted <= DUST {
-                    return Err(reason);
+        let (quantity, short, notional, base_fee) =
+            match self.allowed_with_cost(order, quantity, price, fx) {
+                Ok((notional, fee)) => (quantity, None, notional, fee),
+                Err(reason) if c.fit_to_cash => {
+                    let fitted = self.fit(order, quantity, price, fx);
+                    if fitted <= DUST {
+                        return Err(reason);
+                    }
+                    let notional = price * fitted * c.instrument[k].multiplier() * fx;
+                    let fee = self.fee(k, notional, fitted);
+                    (fitted, Some(reason), notional, fee)
                 }
-                (fitted, Some(reason))
-            }
-            Err(reason) => return Err(reason),
-        };
-        let notional = price * quantity * c.instrument[k].multiplier() * fx;
-        let penalty = if p.liquidation {
+                Err(reason) => return Err(reason),
+            };
+        let penalty = if liquidation {
             notional * c.liquidation.penalty
         } else {
             0.0
         };
-        let fee = self.fee(k, notional, quantity) + penalty;
+        let fee = base_fee + penalty;
         let delta = match order.side {
             Side::Buy => quantity,
             Side::Sell => -quantity,
         };
-        let held = self.portfolio.position(order.ticker).quantity();
+        let pos_before = *self.portfolio.position(order.ticker);
+        let held = pos_before.quantity();
+        let was_spot_short = pos_before.is_short() && !pos_before.is_derivative();
         self.track(k, held, delta, price, fx, fee, t);
         let terms = margin::terms(c, k, notional);
         let effect =
             self.portfolio
                 .apply_fill(order.ticker, order.side, quantity, price, fx, fee, terms);
-        if p.liquidation {
+        self.sync_position_flags(k, was_spot_short);
+        if liquidation {
             self.liquidated(k, quantity, price, penalty, effect, fee, t);
         }
         let fill = Fill {
-            order_id: p.id,
+            order_id: id,
             ticker: order.ticker,
             side: order.side,
             quantity,
@@ -2475,23 +3348,22 @@ impl Run<'_> {
     /// initial requirement (or posts isolated margin) needs the cross
     /// pool's equity after it to cover its initial requirement. Trades
     /// that cut exposure are always allowed.
-    fn allowed(
+    /// Like [`allowed`](Self::allowed), returning `(notional, fee)` so the
+    /// caller does not recompute them.
+    #[inline]
+    fn allowed_with_cost(
         &self,
         order: Order,
         quantity: f64,
         price: f64,
         fx: f64,
-    ) -> Result<(), UnfilledReason> {
+    ) -> Result<(f64, f64), UnfilledReason> {
         let c = self.config;
         let k = order.ticker.0;
         let inst = &c.instrument[k];
         let notional = price * quantity * inst.multiplier() * fx;
         let fee = self.fee(k, notional, quantity);
         let held = self.portfolio.position(order.ticker).quantity();
-        let delta = match order.side {
-            Side::Buy => quantity,
-            Side::Sell => -quantity,
-        };
         let cash_shares = c.margin.is_none() && !inst.is_derivative();
         if cash_shares && order.side == Side::Sell && quantity > held.max(0.0) + DUST {
             return Err(UnfilledReason::InsufficientPosition);
@@ -2501,9 +3373,13 @@ impl Run<'_> {
             return if order.side == Side::Buy && notional + fee > self.portfolio.cash() + DUST {
                 Err(UnfilledReason::InsufficientFunds)
             } else {
-                Ok(())
+                Ok((notional, fee))
             };
         }
+        let delta = match order.side {
+            Side::Buy => quantity,
+            Side::Sell => -quantity,
+        };
         let terms = margin::terms(c, k, notional);
         let (pos, cash) = self
             .portfolio
@@ -2516,15 +3392,26 @@ impl Run<'_> {
             {
                 Err(UnfilledReason::InsufficientFunds)
             } else {
-                Ok(())
+                Ok((notional, fee))
             };
         }
         let posts = terms.isolated_rate.is_some() && (held + delta).abs() > held.abs() + DUST;
         if (after.initial > before.initial + DUST || posts) && after.equity < after.initial {
             Err(UnfilledReason::InsufficientMargin)
         } else {
-            Ok(())
+            Ok((notional, fee))
         }
+    }
+
+    #[inline]
+    fn allowed(
+        &self,
+        order: Order,
+        quantity: f64,
+        price: f64,
+        fx: f64,
+    ) -> Result<(), UnfilledReason> {
+        self.allowed_with_cost(order, quantity, price, fx).map(|_| ())
     }
 
     /// Largest quantity up to `quantity` that [`allowed`](Self::allowed)
@@ -2551,6 +3438,7 @@ impl Run<'_> {
     /// Updates the round trips with a fill of `delta` shares (signed) on a
     /// position of `held` shares.
     #[allow(clippy::too_many_arguments)]
+    #[inline]
     fn track(&mut self, k: usize, held: f64, delta: f64, price: f64, fx: f64, fee: f64, t: i64) {
         let quantity = delta.abs();
         let closing = if held != 0.0 && held.signum() != delta.signum() {
@@ -2560,21 +3448,26 @@ impl Run<'_> {
         };
         let opening = quantity - closing;
         let multiplier = self.config.instrument[k].multiplier();
-        // Cash received (negative when paying), in the base currency, as
-        // if the notional were paid: the sum over a round trip is its P&L.
-        let flow = |q: f64| -delta.signum() * q * price * multiplier * fx;
+        let unit_value = price * multiplier * fx;
+        let sign = -delta.signum();
 
         if closing > 0.0
-            && let Some(i) = self.open_trade[k]
+            && let Some((i, _, exited)) = &mut self.open_trade[k]
         {
-            let (_, exited) = &mut self.trade_qty[i];
+            let i = *i;
             let trade = &mut self.result.trades[i];
-            let part_fee = fee * closing / quantity;
-            trade.exit_price = Some(
-                (trade.exit_price.unwrap_or(0.0) * *exited + price * closing) / (*exited + closing),
-            );
+            let part_fee = if opening == 0.0 {
+                fee
+            } else {
+                fee * closing / quantity
+            };
+            trade.exit_price = Some(if *exited == 0.0 {
+                price
+            } else {
+                (trade.exit_price.unwrap_or(0.0) * *exited + price * closing) / (*exited + closing)
+            });
             *exited += closing;
-            trade.pnl += flow(closing) - part_fee;
+            trade.pnl += sign * closing * unit_value - part_fee;
             trade.fees += part_fee;
             if held.abs() - closing < DUST {
                 trade.exit_time = Some(t);
@@ -2582,40 +3475,42 @@ impl Run<'_> {
             }
         }
         if opening > DUST {
-            let i = match self.open_trade[k] {
-                Some(i) => i,
-                None => {
-                    self.result.trades.push(Trade {
-                        ticker: TickerId(k),
-                        direction: if delta > 0.0 {
-                            Direction::Long
-                        } else {
-                            Direction::Short
-                        },
-                        entry_time: t,
-                        exit_time: None,
-                        quantity: 0.0,
-                        entry_price: 0.0,
-                        exit_price: None,
-                        pnl: 0.0,
-                        fees: 0.0,
-                        cost: 0.0,
-                    });
-                    self.trade_qty.push((0.0, 0.0));
-                    let i = self.result.trades.len() - 1;
-                    self.open_trade[k] = Some(i);
-                    i
-                }
+            if self.open_trade[k].is_none() {
+                self.result.trades.push(Trade {
+                    ticker: TickerId(k),
+                    direction: if delta > 0.0 {
+                        Direction::Long
+                    } else {
+                        Direction::Short
+                    },
+                    entry_time: t,
+                    exit_time: None,
+                    quantity: 0.0,
+                    entry_price: 0.0,
+                    exit_price: None,
+                    pnl: 0.0,
+                    fees: 0.0,
+                    cost: 0.0,
+                });
+                let i = self.result.trades.len() - 1;
+                self.open_trade[k] = Some((i, 0.0, 0.0));
+            }
+            let (i, entered, _) = self.open_trade[k].as_mut().unwrap();
+            let trade = &mut self.result.trades[*i];
+            let part_fee = if closing == 0.0 {
+                fee
+            } else {
+                fee * opening / quantity
             };
-            let (entered, _) = &mut self.trade_qty[i];
-            let trade = &mut self.result.trades[i];
-            let part_fee = fee * opening / quantity;
-            trade.entry_price =
-                (trade.entry_price * *entered + price * opening) / (*entered + opening);
+            trade.entry_price = if *entered == 0.0 {
+                price
+            } else {
+                (trade.entry_price * *entered + price * opening) / (*entered + opening)
+            };
             *entered += opening;
-            trade.pnl += flow(opening) - part_fee;
+            trade.pnl += sign * opening * unit_value - part_fee;
             trade.fees += part_fee;
-            trade.cost += price * opening * multiplier * fx;
+            trade.cost += opening * unit_value;
             trade.quantity = trade.quantity.max((held + delta).abs());
         }
     }
@@ -2623,7 +3518,7 @@ impl Run<'_> {
     /// Final result: open trades valued at their last price.
     fn finish(mut self) -> BacktestResult {
         for (k, open) in self.open_trade.iter().enumerate() {
-            if let Some(i) = *open {
+            if let Some((i, _, _)) = *open {
                 self.result.trades[i].pnl += self.portfolio.position(TickerId(k)).notional();
             }
         }
@@ -5070,5 +5965,135 @@ mod tests {
                 .iter()
                 .any(|u| u.reason == UnfilledReason::BracketSibling)
         );
+    }
+
+    #[test]
+    fn fast_market_fill_and_block_active_match_general_path_bit_exact() {
+        use crate::indicator::{
+            Indicator, Source, average::Ema, average::Sma, momentum::Rsi,
+        };
+        use crate::rule::Rule;
+
+        // 150 bars crosses two 64-bar blocks plus a 22-bar partial tail block.
+        let make_bars = |offset: f64| -> Vec<Bar> {
+            (0..150)
+                .map(|d| {
+                    let c = 50.0 + offset + ((d as f64) * 0.23 + offset).sin() * 15.0 + (d as f64) * 0.1;
+                    let o = c * 0.995;
+                    let h = c.max(o) * 1.01;
+                    let l = c.min(o) * 0.99;
+                    test_bar(d * DAY, o, h, l, c)
+                })
+                .collect()
+        };
+
+        // Strategy mixes static block-transposed signals (`Then`) with buys,
+        // partial sells, full sells, insufficient-cash buys, and invalid sells.
+        #[derive(Clone, Copy)]
+        struct StressTrader;
+        impl Payable for StressTrader {
+            type State = ();
+            fn execute(&self, ctx: &mut Ctx<'_>, _: &mut ()) -> ControlFlow<Stop> {
+                let t = ctx.ticker();
+                let q = ctx.portfolio().position(t).quantity();
+                let day = ctx.timestamp() / DAY;
+                if q > 0.0 {
+                    if day % 3 == 0 {
+                        ctx.sell((q / 2.0).floor().max(1.0));
+                    } else {
+                        ctx.sell(q);
+                    }
+                    // Also test a second sell on the same slot exceeding held.
+                    if day % 7 == 0 {
+                        ctx.sell(100.0);
+                    }
+                } else {
+                    ctx.buy(15.0);
+                    if day % 11 == 0 {
+                        // Forces InsufficientFunds on cash account (<= bar volume 1000).
+                        ctx.buy(900.0);
+                    }
+                }
+                pass()
+            }
+        }
+
+        let rule = Source::Close
+            .above(Sma::new(10))
+            .or(Rsi::new(7).below(40.0))
+            .and(Ema::new(5).above(Ema::new(12)).not().not())
+            .then(StressTrader);
+
+        let bars_a = make_bars(0.0);
+        let bars_b = make_bars(5.0);
+        let bars_c = make_bars(10.0);
+
+        let cfg_fast = config(vec!["A", "B", "C"])
+            .with_cash(2_500.0)
+            .with_slippage(0.001)
+            .with_fee(Fee(FeeKind::Percentage(0.001)));
+        // Setting volume_limit(1.0) bypasses `fill_market_fast` while allowing
+        // full fills (bar volume = 1000 >= max order quantity = 15).
+        let cfg_general = cfg_fast.clone().with_volume_limit(1.0);
+
+        let r_fast = engine(
+            cfg_fast.clone(),
+            rule,
+            vec![("A", bars_a.clone()), ("B", bars_b.clone()), ("C", bars_c.clone())],
+        )
+        .run()
+        .unwrap();
+        let r_general = engine(
+            cfg_general,
+            rule,
+            vec![("A", bars_a.clone()), ("B", bars_b.clone()), ("C", bars_c.clone())],
+        )
+        .run()
+        .unwrap();
+
+        assert!(!r_fast.fills.is_empty());
+        assert!(!r_fast.unfilled.is_empty());
+        assert!(!r_fast.trades.is_empty());
+        assert_eq!(r_fast.equity_curve, r_general.equity_curve);
+        assert_eq!(r_fast.fills, r_general.fills);
+        assert_eq!(r_fast.trades, r_general.trades);
+        assert_eq!(r_fast.unfilled, r_general.unfilled);
+        assert_eq!(r_fast.portfolio, r_general.portfolio);
+
+        // Also verify with a mid-block delisting (switches aligned -> delisted).
+        let mut e_delist_fast = engine(
+            cfg_fast.clone(),
+            rule,
+            vec![("A", bars_a.clone()), ("B", bars_b.clone()), ("C", bars_c.clone())],
+        );
+        e_delist_fast
+            .add_corporate_actions(
+                "B",
+                vec![CorporateAction {
+                    timestamp: 80 * DAY,
+                    kind: CorporateActionKind::Delisting { price: None },
+                }],
+            )
+            .unwrap();
+        let mut e_delist_gen = engine(
+            cfg_fast.with_volume_limit(1.0),
+            rule,
+            vec![("A", bars_a), ("B", bars_b), ("C", bars_c)],
+        );
+        e_delist_gen
+            .add_corporate_actions(
+                "B",
+                vec![CorporateAction {
+                    timestamp: 80 * DAY,
+                    kind: CorporateActionKind::Delisting { price: None },
+                }],
+            )
+            .unwrap();
+        let rd_fast = e_delist_fast.run().unwrap();
+        let rd_gen = e_delist_gen.run().unwrap();
+        assert_eq!(rd_fast.equity_curve, rd_gen.equity_curve);
+        assert_eq!(rd_fast.fills, rd_gen.fills);
+        assert_eq!(rd_fast.trades, rd_gen.trades);
+        assert_eq!(rd_fast.portfolio, rd_gen.portfolio);
     }
 }

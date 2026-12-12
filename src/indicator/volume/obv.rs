@@ -32,27 +32,26 @@ impl Indicator for Obv {
 
     // A running total: compute every bar in one pass.
     fn history(&self, series: &Series<'_>) -> Vec<Option<f64>> {
-        let mut obv = 0.0;
-        let mut prev: Option<f64> = None;
-        series
-            .iter()
-            .map(|bar| {
-                let close = bar.close();
-                if !close.is_finite() {
-                    // NaN stays NaN, so every later total is `None`.
-                    obv = f64::NAN;
-                } else if let Some(p) = prev {
-                    let volume = bar.volume() as f64;
-                    if close > p {
-                        obv += volume;
-                    } else if close < p {
-                        obv -= volume;
-                    }
-                }
-                prev = Some(close);
-                finite(obv)
-            })
-            .collect()
+        let Some((first, rest)) = series.split_first() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(series.len());
+        let mut prev = first.close();
+        let mut obv = if prev.is_finite() { 0.0 } else { f64::NAN };
+        out.push(finite(obv));
+        for bar in rest {
+            let close = bar.close();
+            if close.is_finite() {
+                // Branchless sign avoids ~50% branch mispredictions on random-walk closes.
+                let sign = (i32::from(close > prev) - i32::from(close < prev)) as f64;
+                obv += sign * (bar.volume() as f64);
+            } else {
+                obv = f64::NAN;
+            }
+            prev = close;
+            out.push(finite(obv));
+        }
+        out
     }
 }
 

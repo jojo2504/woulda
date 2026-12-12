@@ -96,6 +96,46 @@ impl Indicator for Cmf {
         let volume: f64 = window.iter().map(|b| b.volume() as f64).sum();
         finite(flow / volume)
     }
+
+    /// O(n) rolling sums of money flow volume and volume.
+    fn history(&self, series: &Series<'_>) -> Vec<Option<f64>> {
+        let n = series.len();
+        let p = self.period;
+        if n < p {
+            return vec![None; n];
+        }
+        let mut mfvs = Vec::with_capacity(n);
+        let mut out = Vec::with_capacity(n);
+        let mut sum_flow = 0.0;
+        let mut sum_vol = 0.0;
+        let mut bad_in_win = 0usize;
+        for (i, b) in series.iter().enumerate() {
+            let mfv = money_flow_volume(b);
+            let vol = b.volume() as f64;
+            mfvs.push((mfv, vol));
+            if mfv.is_finite() {
+                sum_flow += mfv;
+            } else {
+                bad_in_win += 1;
+            }
+            sum_vol += vol;
+            if i >= p {
+                let (old_mfv, old_vol) = mfvs[i - p];
+                if old_mfv.is_finite() {
+                    sum_flow -= old_mfv;
+                } else {
+                    bad_in_win -= 1;
+                }
+                sum_vol -= old_vol;
+            }
+            if i + 1 >= p && bad_in_win == 0 {
+                out.push(finite(sum_flow / sum_vol));
+            } else {
+                out.push(None);
+            }
+        }
+        out
+    }
 }
 
 /// Chaikin oscillator: `EMA(ADL, fast) - EMA(ADL, slow)`.

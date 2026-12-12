@@ -111,3 +111,53 @@ fn metrics_round_trip() {
     let back: Metrics = serde_json::from_str(&json).unwrap();
     assert_eq!(back, metrics);
 }
+
+#[test]
+fn portfolio_position_flags_round_trip() {
+    use woulda::backtest::{Config, Ctx, Engine};
+    use woulda::data::BarData;
+    use woulda::rule::Payable;
+    use std::ops::ControlFlow;
+
+    struct Raw(i64, f64);
+    impl BarData for Raw {
+        fn timestamp(&self) -> i64 { self.0 }
+        fn open(&self) -> f64 { self.1 }
+        fn high(&self) -> f64 { self.1 }
+        fn low(&self) -> f64 { self.1 }
+        fn close(&self) -> f64 { self.1 }
+        fn adjclose(&self) -> f64 { self.1 }
+        fn volume(&self) -> u64 { 1_000 }
+    }
+    struct BuyOnce;
+    impl Payable for BuyOnce {
+        type State = ();
+        fn execute(&self, ctx: &mut Ctx<'_>, _: &mut ()) -> ControlFlow<woulda::rule::Stop> {
+            if !ctx.portfolio().holds(ctx.ticker()) && ctx.pending_orders().next().is_none() {
+                ctx.buy(10.0);
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    let cfg = Config::new(["AAPL"], Fee(FeeKind::Constant(1.0)), range(), Interval::D1);
+    let mut eng = Engine::new(cfg, BuyOnce);
+    let start = range().start.unix_timestamp();
+    eng.add_data(
+        "AAPL",
+        vec![
+            Raw(start, 100.0),
+            Raw(start + 86_400, 105.0),
+            Raw(start + 2 * 86_400, 110.0),
+        ],
+    )
+    .unwrap();
+    let res = eng.run().unwrap();
+    let pos = res.portfolio.position(serde_json::from_str::<TickerId>("0").unwrap());
+    assert_eq!(pos.last_price(), Some(110.0));
+    assert_eq!(pos.last_update(), Some(start + 2 * 86_400));
+
+    let json = serde_json::to_string(&res).unwrap();
+    let back: BacktestResult = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, res);
+}

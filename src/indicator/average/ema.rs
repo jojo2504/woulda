@@ -2,7 +2,7 @@
 
 use crate::backtest::config::Ticker;
 use crate::data::Bar;
-use crate::indicator::{Indicator, Source, defined, ema_series, finite, pad, tail_of};
+use crate::indicator::{Indicator, Source, smooth_option_history, tail_of};
 use crate::indicator::{Series, cached_history};
 
 /// Exponential moving average, seeded with the SMA of the first `period`
@@ -69,11 +69,8 @@ impl<I: Indicator<Output = f64>> Indicator for Ema<I> {
 
     // The EMA depends on the whole history: compute every bar in one pass.
     fn history(&self, series: &Series<'_>) -> Vec<Option<f64>> {
-        let values = defined(&cached_history(&self.input, series));
-        pad(
-            series.len(),
-            ema_series(&values, self.period).into_iter().map(finite),
-        )
+        let input = cached_history(&self.input, series);
+        smooth_option_history(&input, self.period, 2.0 / (self.period as f64 + 1.0))
     }
 }
 

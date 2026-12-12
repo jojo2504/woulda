@@ -1,7 +1,7 @@
 //! Ultimate oscillator.
 
 use crate::data::{Bar, BarData};
-use crate::indicator::{Indicator, finite, last_n};
+use crate::indicator::{Indicator, Series, finite, last_n};
 
 /// Ultimate oscillator: buying pressure over true range, averaged over
 /// three periods with weights 4, 2 and 1, from 0 to 100.
@@ -78,6 +78,51 @@ impl Indicator for UltimateOscillator {
             return None;
         }
         finite(uo)
+    }
+
+    /// Precomputes `(BP, TR)` once, eliminating per-bar Vec allocations while
+    /// remaining bit-exact with `value`.
+    fn history(&self, series: &Series<'_>) -> Vec<Option<f64>> {
+        let n = series.len();
+        let win = self.long + 1;
+        if n < win {
+            return vec![None; n];
+        }
+        let mut parts = Vec::with_capacity(n - 1);
+        for w in series.windows(2) {
+            let prev = w[0].close();
+            let low = w[1].low().min(prev);
+            parts.push((w[1].close() - low, w[1].high().max(prev) - low));
+        }
+        let mut good_run = Vec::with_capacity(n);
+        let mut run = 0usize;
+        for b in series.iter() {
+            if b.high().is_finite() && b.low().is_finite() && b.close().is_finite() {
+                run += 1;
+            } else {
+                run = 0;
+            }
+            good_run.push(run);
+        }
+        let mut out = Vec::with_capacity(n);
+        out.resize(self.long, None);
+        for i in self.long..n {
+            if good_run[i] < win {
+                out.push(None);
+                continue;
+            }
+            let end = i;
+            let avg = |k: usize| {
+                let (bp, tr) = parts[end - k..end]
+                    .iter()
+                    .fold((0.0, 0.0), |(a, b), (bp, tr)| (a + bp, b + tr));
+                bp / tr
+            };
+            let uo =
+                100.0 * (4.0 * avg(self.short) + 2.0 * avg(self.medium) + avg(self.long)) / 7.0;
+            out.push(finite(uo));
+        }
+        out
     }
 }
 

@@ -2,7 +2,7 @@
 
 use crate::backtest::config::Ticker;
 use crate::data::Bar;
-use crate::indicator::{Indicator, Source, defined, ema_series, finite, pad, tail_of};
+use crate::indicator::{Indicator, Source, tail_of};
 use crate::indicator::{Series, cached_history};
 
 /// MACD: fast EMA minus slow EMA, the EMA of that line, and their difference.
@@ -97,33 +97,179 @@ impl<I: Indicator<Output = f64>> Indicator for Macd<I> {
         tail_of(&self.history(&Series::new(series)), n)
     }
 
-    // EMAs depend on the whole history: compute every bar in one pass.
+    // EMAs depend on the whole history: compute every bar in one fused
+    // streaming pass with zero intermediate allocations.
     fn history(&self, series: &Series<'_>) -> Vec<Option<MacdOutput>> {
-        let v = defined(&cached_history(&self.input, series));
-        let fast = ema_series(&v, self.fast);
-        let slow = ema_series(&v, self.slow);
-        // slow[j] is at input index j + slow - 1. The fast EMA at that same
-        // input index is fast[j + slow - fast]. `new` asserts fast < slow.
-        let offset = self.slow - self.fast;
-        let macd_line: Vec<f64> = slow
-            .iter()
-            .zip(fast.iter().skip(offset))
-            .map(|(s, f)| f - s)
-            .collect();
-        let signal = ema_series(&macd_line, self.signal);
-        // signal[k] lines up with macd_line[k + signal - 1].
-        let out = macd_line
-            .iter()
-            .skip(self.signal - 1)
-            .zip(signal)
-            .map(|(&macd, signal)| {
+        let input = cached_history(&self.input, series);
+        let total = input.len();
+        let start = input.iter().position(Option::is_some).unwrap_or(total);
+        let avail = total - start;
+        let warmup = self.slow + self.signal - 1;
+        if avail < warmup {
+            return vec![None; total];
+        }
+        let mut out = Vec::with_capacity(total);
+        out.resize(start + warmup - 1, None);
+        let slice = &input[start..];
+
+        let alpha_f = 2.0 / (self.fast as f64 + 1.0);
+        let bf = 1.0 - alpha_f;
+        let alpha_s = 2.0 / (self.slow as f64 + 1.0);
+        let bs = 1.0 - alpha_s;
+        let alpha_sig = 2.0 / (self.signal as f64 + 1.0);
+        let bsig = 1.0 - alpha_sig;
+
+        // Seed fast EMA over 0..fast, and accumulate slow seed over 0..slow.
+        let mut sum_f = 0.0;
+        for v in &slice[..self.fast] {
+            sum_f += v.unwrap_or(f64::NAN);
+        }
+        let mut ema_f = sum_f / self.fast as f64;
+        let mut sum_s = sum_f;
+        for v in &slice[self.fast..self.slow] {
+            let x = v.unwrap_or(f64::NAN);
+            sum_s += x;
+            ema_f = bf * ema_f + alpha_f * x;
+        }
+        let mut ema_s = sum_s / self.slow as f64;
+
+        // Seed signal EMA over the first `signal` MACD values (indices slow-1 .. slow+signal-1).
+        let mut macd = ema_f - ema_s;
+        let mut sum_sig = macd;
+        for v in &slice[self.slow..warmup] {
+            let x = v.unwrap_or(f64::NAN);
+            ema_f = bf * ema_f + alpha_f * x;
+            ema_s = bs * ema_s + alpha_s * x;
+            macd = ema_f - ema_s;
+            sum_sig += macd;
+        }
+        let mut ema_sig = sum_sig / self.signal as f64;
+        let emit = |m: f64, s: f64| -> Option<MacdOutput> {
+            let hist = m - s;
+            if m.is_finite() && s.is_finite() && hist.is_finite() {
                 Some(MacdOutput {
-                    macd: finite(macd)?,
-                    signal: finite(signal)?,
-                    histogram: finite(macd - signal)?,
+                    macd: m,
+                    signal: s,
+                    histogram: hist,
                 })
-            });
-        pad(series.len(), out)
+            } else {
+                None
+            }
+        };
+        out.push(emit(macd, ema_sig));
+
+        let bf2 = bf * bf;
+        let bf3 = bf2 * bf;
+        let bf4 = bf2 * bf2;
+        let bs2 = bs * bs;
+        let bs3 = bs2 * bs;
+        let bs4 = bs2 * bs2;
+        let bsig2 = bsig * bsig;
+        let bsig3 = bsig2 * bsig;
+        let bsig4 = bsig2 * bsig2;
+
+        // 4-step prefix-invariant blocked EMA recurrences for fast, slow, and signal lines.
+        let rest = &slice[warmup..];
+        let mut chunks = rest.chunks_exact(4);
+        for c in &mut chunks {
+            let x0 = c[0].unwrap_or(f64::NAN);
+            let x1 = c[1].unwrap_or(f64::NAN);
+            let x2 = c[2].unwrap_or(f64::NAN);
+            let x3 = c[3].unwrap_or(f64::NAN);
+
+            let xf0 = alpha_f * x0;
+            let pf1 = bf * xf0 + alpha_f * x1;
+            let pf2 = bf * pf1 + alpha_f * x2;
+            let pf3 = bf * pf2 + alpha_f * x3;
+            let ef0 = bf * ema_f + xf0;
+            let ef1 = bf2 * ema_f + pf1;
+            let ef2 = bf3 * ema_f + pf2;
+            let ef3 = bf4 * ema_f + pf3;
+            ema_f = ef3;
+
+            let xs0 = alpha_s * x0;
+            let ps1 = bs * xs0 + alpha_s * x1;
+            let ps2 = bs * ps1 + alpha_s * x2;
+            let ps3 = bs * ps2 + alpha_s * x3;
+            let es0 = bs * ema_s + xs0;
+            let es1 = bs2 * ema_s + ps1;
+            let es2 = bs3 * ema_s + ps2;
+            let es3 = bs4 * ema_s + ps3;
+            ema_s = es3;
+
+            let m0 = ef0 - es0;
+            let m1 = ef1 - es1;
+            let m2 = ef2 - es2;
+            let m3 = ef3 - es3;
+
+            let xm0 = alpha_sig * m0;
+            let pm1 = bsig * xm0 + alpha_sig * m1;
+            let pm2 = bsig * pm1 + alpha_sig * m2;
+            let pm3 = bsig * pm2 + alpha_sig * m3;
+            let sig0 = bsig * ema_sig + xm0;
+            let sig1 = bsig2 * ema_sig + pm1;
+            let sig2 = bsig3 * ema_sig + pm2;
+            let sig3 = bsig4 * ema_sig + pm3;
+            ema_sig = sig3;
+
+            out.extend_from_slice(&[
+                emit(m0, sig0),
+                emit(m1, sig1),
+                emit(m2, sig2),
+                emit(m3, sig3),
+            ]);
+        }
+        let rem = chunks.remainder();
+        match rem.len() {
+            0 => {}
+            1 => {
+                let x0 = rem[0].unwrap_or(f64::NAN);
+                let ef0 = bf * ema_f + alpha_f * x0;
+                let es0 = bs * ema_s + alpha_s * x0;
+                let m0 = ef0 - es0;
+                let sig0 = bsig * ema_sig + alpha_sig * m0;
+                out.push(emit(m0, sig0));
+            }
+            2 => {
+                let x0 = rem[0].unwrap_or(f64::NAN);
+                let x1 = rem[1].unwrap_or(f64::NAN);
+                let xf0 = alpha_f * x0;
+                let pf1 = bf * xf0 + alpha_f * x1;
+                let xs0 = alpha_s * x0;
+                let ps1 = bs * xs0 + alpha_s * x1;
+                let m0 = (bf * ema_f + xf0) - (bs * ema_s + xs0);
+                let m1 = (bf2 * ema_f + pf1) - (bs2 * ema_s + ps1);
+                let xm0 = alpha_sig * m0;
+                let pm1 = bsig * xm0 + alpha_sig * m1;
+                out.extend_from_slice(&[
+                    emit(m0, bsig * ema_sig + xm0),
+                    emit(m1, bsig2 * ema_sig + pm1),
+                ]);
+            }
+            _ => {
+                let x0 = rem[0].unwrap_or(f64::NAN);
+                let x1 = rem[1].unwrap_or(f64::NAN);
+                let x2 = rem[2].unwrap_or(f64::NAN);
+                let xf0 = alpha_f * x0;
+                let pf1 = bf * xf0 + alpha_f * x1;
+                let pf2 = bf * pf1 + alpha_f * x2;
+                let xs0 = alpha_s * x0;
+                let ps1 = bs * xs0 + alpha_s * x1;
+                let ps2 = bs * ps1 + alpha_s * x2;
+                let m0 = (bf * ema_f + xf0) - (bs * ema_s + xs0);
+                let m1 = (bf2 * ema_f + pf1) - (bs2 * ema_s + ps1);
+                let m2 = (bf3 * ema_f + pf2) - (bs3 * ema_s + ps2);
+                let xm0 = alpha_sig * m0;
+                let pm1 = bsig * xm0 + alpha_sig * m1;
+                let pm2 = bsig * pm1 + alpha_sig * m2;
+                out.extend_from_slice(&[
+                    emit(m0, bsig * ema_sig + xm0),
+                    emit(m1, bsig2 * ema_sig + pm1),
+                    emit(m2, bsig3 * ema_sig + pm2),
+                ]);
+            }
+        }
+        out
     }
 }
 

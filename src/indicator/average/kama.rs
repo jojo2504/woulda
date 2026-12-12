@@ -89,7 +89,7 @@ impl<I: Indicator<Output = f64>> Indicator for Kama<I> {
         tail_of(&self.history(&Series::new(series)), n)
     }
 
-    // Recursive: compute every bar in one pass.
+    // Recursive: compute every bar in one O(n) pass with a rolling noise sum.
     fn history(&self, series: &Series<'_>) -> Vec<Option<f64>> {
         let v = defined(&cached_history(&self.input, series));
         let n = self.period;
@@ -99,17 +99,25 @@ impl<I: Indicator<Output = f64>> Indicator for Kama<I> {
             return vec![None; series.len()];
         };
         let mut kama = seed;
-        let out: Vec<Option<f64>> = (n..v.len())
-            .map(|t| {
-                let change = (v[t] - v[t - n]).abs();
-                let noise: f64 = (t - n + 1..=t).map(|i| (v[i] - v[i - 1]).abs()).sum();
-                // No movement at all: efficiency 0 (the NaN check keeps NaN).
-                let er = if noise == 0.0 { 0.0 } else { change / noise };
-                let sc = (er * (fast - slow) + slow).powi(2);
-                kama += sc * (v[t] - kama);
-                finite(kama)
-            })
-            .collect();
+        let mut out = Vec::with_capacity(v.len().saturating_sub(n));
+        let mut noise: f64 = (1..n).map(|i| (v[i] - v[i - 1]).abs()).sum();
+        for t in n..v.len() {
+            noise += (v[t] - v[t - 1]).abs();
+            if t > n {
+                noise -= (v[t - n] - v[t - n - 1]).abs();
+            }
+            // Clamp negative float drift to 0 while keeping NaN as NaN.
+            let noise_val = if noise < 0.0 { 0.0 } else { noise };
+            let change = (v[t] - v[t - n]).abs();
+            let er = if noise_val == 0.0 {
+                0.0
+            } else {
+                change / noise_val
+            };
+            let sc = (er * (fast - slow) + slow).powi(2);
+            kama += sc * (v[t] - kama);
+            out.push(finite(kama));
+        }
         pad(series.len(), out)
     }
 }

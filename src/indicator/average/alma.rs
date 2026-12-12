@@ -97,8 +97,23 @@ impl<I: Indicator<Output = f64>> Indicator for Alma<I> {
     }
 
     fn history(&self, series: &Series<'_>) -> Vec<Option<f64>> {
-        window_history(&cached_history(&self.input, series), self.period, |w| {
-            self.of_window(w)
+        // Precompute the Gaussian weights once instead of calling `exp()` on every bar.
+        let m = self.offset * (self.period as f64 - 1.0);
+        let s = self.period as f64 / self.sigma;
+        let denom = 2.0 * s * s;
+        let mut weights = Vec::with_capacity(self.period);
+        let mut norm = 0.0;
+        for i in 0..self.period {
+            let w = (-(i as f64 - m).powi(2) / denom).exp();
+            weights.push(w);
+            norm += w;
+        }
+        window_history(&cached_history(&self.input, series), self.period, |window| {
+            let mut sum = 0.0;
+            for (&w, &v) in weights.iter().zip(window) {
+                sum += w * v;
+            }
+            finite(sum / norm)
         })
     }
 }
