@@ -71,9 +71,11 @@ impl<I: Indicator<Output = f64>> Indicator for StdDev<I> {
 
     // Rolling O(n) pass for period > 8; exact per-window pass for small periods.
     fn history(&self, series: &Series<'_>) -> Vec<Option<f64>> {
-        rolling_mean_and_std_history(&cached_history(&self.input, series), self.period, |_, sd| {
-            Some(sd)
-        })
+        rolling_mean_and_std_history(
+            &cached_history(&self.input, series),
+            self.period,
+            |_, sd| Some(sd),
+        )
     }
 }
 

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.0
+
+### Breaking Changes
+- **Priority-ordered entry fills**: a slot's new entries are now ranked by `Ctx::set_priority` (higher first, none last) and then by `Config::with_entry_tiebreak` whether or not `Config::with_max_positions` is set, and the kept entries are placed in the book in that order. When cash cannot cover every entry, the best-ranked ones fill first instead of the ones listed first in the config. Because the default tiebreak is `EntryTiebreak::Seeded(0)`, multi-ticker runs with several same-slot entries and no priorities may fill in a different order than in 0.5.x. Use `EntryTiebreak::TickerOrder` to go back to config order. No public API or serde changes.
+
 ## 0.5.1
 
 ### Performance

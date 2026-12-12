@@ -90,7 +90,11 @@ impl Indicator for Adx {
             let down = pl - cl;
             // Non-short-circuiting bitwise `&` compiles branchlessly (cmov/blend).
             let plus = if (up > down) & (up > 0.0) { up } else { 0.0 };
-            let minus = if (down > up) & (down > 0.0) { down } else { 0.0 };
+            let minus = if (down > up) & (down > 0.0) {
+                down
+            } else {
+                0.0
+            };
             (tr, plus, minus)
         }
 
@@ -241,8 +245,10 @@ impl Indicator for Adx {
                 let pp1 = b1 * xp0 + alpha * p1;
                 let xm0 = alpha * m0;
                 let pm1 = b1 * xm0 + alpha * m1;
-                let (pdi0, mdi0, dx0) = di_dx(b1 * sm_tr + xt0, b1 * sm_plus + xp0, b1 * sm_minus + xm0);
-                let (pdi1, mdi1, dx1) = di_dx(b2 * sm_tr + pt1, b2 * sm_plus + pp1, b2 * sm_minus + pm1);
+                let (pdi0, mdi0, dx0) =
+                    di_dx(b1 * sm_tr + xt0, b1 * sm_plus + xp0, b1 * sm_minus + xm0);
+                let (pdi1, mdi1, dx1) =
+                    di_dx(b2 * sm_tr + pt1, b2 * sm_plus + pp1, b2 * sm_minus + pm1);
                 let xd0 = alpha * dx0;
                 let pd1 = b1 * xd0 + alpha * dx1;
                 out.extend_from_slice(&[
@@ -263,9 +269,12 @@ impl Indicator for Adx {
                 let xm0 = alpha * m0;
                 let pm1 = b1 * xm0 + alpha * m1;
                 let pm2 = b1 * pm1 + alpha * m2;
-                let (pdi0, mdi0, dx0) = di_dx(b1 * sm_tr + xt0, b1 * sm_plus + xp0, b1 * sm_minus + xm0);
-                let (pdi1, mdi1, dx1) = di_dx(b2 * sm_tr + pt1, b2 * sm_plus + pp1, b2 * sm_minus + pm1);
-                let (pdi2, mdi2, dx2) = di_dx(b3 * sm_tr + pt2, b3 * sm_plus + pp2, b3 * sm_minus + pm2);
+                let (pdi0, mdi0, dx0) =
+                    di_dx(b1 * sm_tr + xt0, b1 * sm_plus + xp0, b1 * sm_minus + xm0);
+                let (pdi1, mdi1, dx1) =
+                    di_dx(b2 * sm_tr + pt1, b2 * sm_plus + pp1, b2 * sm_minus + pm1);
+                let (pdi2, mdi2, dx2) =
+                    di_dx(b3 * sm_tr + pt2, b3 * sm_plus + pp2, b3 * sm_minus + pm2);
                 let xd0 = alpha * dx0;
                 let pd1 = b1 * xd0 + alpha * dx1;
                 let pd2 = b1 * pd1 + alpha * dx2;
